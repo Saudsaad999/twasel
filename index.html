@@ -70,6 +70,11 @@
       </div>
 
       <div class="flex items-center gap-1.5 sm:gap-3 shrink-0">
+        <a href="https://twasel.onrender.com/qr?channelId=p1&name=واتساب%20الأساسي" target="_blank" rel="noopener noreferrer" title="ربط الواتساب عبر QR" class="bg-slate-800 hover:bg-slate-700 text-emerald-400 px-2.5 sm:px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5">
+          <i class="fa-solid fa-qrcode"></i>
+          <span class="hidden md:inline">ربط QR</span>
+        </a>
+
         <button type="button" onclick="openAnalyticsModal()" title="تحليلات الموظفين" class="bg-slate-800 hover:bg-slate-700 text-emerald-400 px-2.5 sm:px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-2 cursor-pointer">
           <i class="fa-solid fa-chart-pie"></i>
           <span class="hidden md:inline">تحليلات الموظفين</span>
@@ -327,6 +332,7 @@
     let replyChannelId = '';
     let liveWaStatus = { connected: false, phone: '', sessions: [] };
     let isMobileChatView = false;
+    let failCountWa = 0;
 
     function isMobileScreen() {
       return window.innerWidth < 1024;
@@ -410,10 +416,10 @@
 
     function escapeHtml(str) {
       return String(str || '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
+        .replace(/&/g, '&')
+        .replace(/</g, '<')
+        .replace(/>/g, '>')
+        .replace(/"/g, '"');
     }
 
     function openMobileMediaModal(url, name) {
@@ -570,8 +576,11 @@
     async function checkLiveWhatsAppNumber() {
       const indicator = document.getElementById('wa-live-indicator');
       try {
-        const res = await fetch(`${WA_SERVER_URL}/status`);
+        const res = await fetch(`${WA_SERVER_URL}/status`, { cache: 'no-store' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
         const data = await res.json();
+        failCountWa = 0;
+
         const sessions = Array.isArray(data.sessions) ? data.sessions : [];
         const connectedSessions = sessions.filter(s => s.connected);
 
@@ -581,7 +590,10 @@
           sessions
         };
       } catch (err) {
-        liveWaStatus = { connected: false, phone: '', sessions: [] };
+        failCountWa++;
+        if (failCountWa >= 3) {
+          liveWaStatus = { connected: false, phone: '', sessions: [] };
+        }
       }
 
       if (indicator) {
