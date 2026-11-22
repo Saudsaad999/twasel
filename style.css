@@ -13,6 +13,7 @@ body {
   font-family: 'Tajawal', sans-serif;
   background-color: var(--ghadaq-soft);
   color: #0f172a;
+  -webkit-overflow-scrolling: touch;
 }
 
 .bg-emerald-600 {
