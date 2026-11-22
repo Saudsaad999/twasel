@@ -1,5 +1,11 @@
-const { makeWASocket, useMultiFileAuthState, DisconnectReason } = require('@whiskeysockets/baileys');
+const {
+    makeWASocket,
+    useMultiFileAuthState,
+    DisconnectReason,
+    downloadContentFromMessage
+} = require('@whiskeysockets/baileys');
 const { createClient } = require('@supabase/supabase-js');
+const cloudinary = require('cloudinary').v2;
 const QRCode = require('qrcode');
 const express = require('express');
 const cors = require('cors');
@@ -9,9 +15,12 @@ app.use(express.json());
 app.use(cors());
 
 const PORT = process.env.PORT || 3000;
-const SUPABASE_URL = 'https://veeydctazdsjbcbymrbb.supabase.co';
-const SUPABASE_KEY = 'sb_publishable_wEj9ef1Qkvfqx2OlVxikVA_m4p4Ubz3';
+const SUPABASE_URL = process.env.SUPABASE_URL || 'https://veeydctazdsjbcbymrbb.supabase.co';
+const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY || 'sb_publishable_wEj9ef1Qkvfqx2OlVxikVA_m4p4Ubz3';
 const dbClient = createClient(SUPABASE_URL, SUPABASE_KEY);
+
+// إعداد Cloudinary (يقرأ CLOUDINARY_URL تلقائياً من Environment Variables)
+cloudinary.config({ secure: true });
 
 // تشغيل القناتين المحدتين فقط
 const ALLOWED_CHANNELS = ['p1', 'p2'];
@@ -29,6 +38,56 @@ function formatSaudiPhone(val) {
         digits = '966' + digits.slice(1);
     }
     return digits;
+}
+
+async function uploadBufferToCloudinary(buffer, folder = 'tawasulna_wa', resourceType = 'auto') {
+    return new Promise((resolve, reject) => {
+        const stream = cloudinary.uploader.upload_stream(
+            { folder, resource_type: resourceType },
+            (err, result) => {
+                if (err) return reject(err);
+                resolve(result);
+            }
+        );
+        stream.end(buffer);
+    });
+}
+
+async function extractAndUploadWaMedia(msgContent) {
+    if (!msgContent) return null;
+
+    const mediaMap = [
+        { key: 'imageMessage', type: 'image', cType: 'image', defaultExt: 'jpg', mimeFallback: 'image/jpeg' },
+        { key: 'documentMessage', type: 'document', cType: 'raw', defaultExt: 'bin', mimeFallback: 'application/octet-stream' },
+        { key: 'videoMessage', type: 'video', cType: 'video', defaultExt: 'mp4', mimeFallback: 'video/mp4' },
+        { key: 'audioMessage', type: 'audio', cType: 'video', defaultExt: 'ogg', mimeFallback: 'audio/ogg' }
+    ];
+
+    for (const item of mediaMap) {
+        const node = msgContent[item.key];
+        if (!node) continue;
+
+        const stream = await downloadContentFromMessage(node, item.type);
+        const chunks = [];
+        for await (const chunk of stream) {
+            chunks.push(chunk);
+        }
+        const buffer = Buffer.concat(chunks);
+        const uploaded = await uploadBufferToCloudinary(buffer, 'tawasulna_wa', item.cType);
+
+        const fileName =
+            node.fileName ||
+            `${item.type}_${Date.now()}.${(node.mimetype && node.mimetype.split('/')[1]) || item.defaultExt}`;
+
+        return {
+            media_url: uploaded.secure_url,
+            media_type: node.mimetype || item.mimeFallback,
+            file_name: fileName,
+            caption: node.caption || ''
+        };
+    }
+
+    return null;
 }
 
 async function startSessionForChannel(channel) {
@@ -110,13 +169,24 @@ async function startSessionForChannel(channel) {
                 const rawContact = candidateJid.replace('@s.whatsapp.net', '').replace('@lid', '');
                 const senderPhone = formatSaudiPhone(rawContact) || rawContact;
 
-                const messageText =
-                    msg.message.conversation ||
-                    msg.message.extendedTextMessage?.text ||
-                    msg.message.imageMessage?.caption ||
-                    msg.message.videoMessage?.caption ||
-                    'رسالة مرفقة أو وسائط';
+                const content = msg.message.ephemeralMessage?.message || msg.message;
 
+                let mediaData = null;
+                try {
+                    mediaData = await extractAndUploadWaMedia(content);
+                } catch (mediaErr) {
+                    console.error(`⚠️ تعذر رفع مرفق الواتساب إلى Cloudinary [${channelId}]:`, mediaErr.message);
+                }
+
+                const plainText =
+                    content.conversation ||
+                    content.extendedTextMessage?.text ||
+                    mediaData?.caption ||
+                    content.imageMessage?.caption ||
+                    content.videoMessage?.caption ||
+                    '';
+
+                const messageText = plainText || (mediaData ? mediaData.media_url : 'رسالة مرفقة أو وسائط');
                 const pushName = msg.pushName || `عميل واتساب (${senderPhone})`;
 
                 // البحث عن محادثة لنفس المرسل على نفس القناة تحديداً
@@ -165,20 +235,36 @@ async function startSessionForChannel(channel) {
                     convId = newConv[0].id;
                 }
 
+                const msgPayload = {
+                    conversation_id: convId,
+                    from_type: 'customer',
+                    text: messageText,
+                    via_channel: channelId
+                };
+
+                if (mediaData) {
+                    msgPayload.media_url = mediaData.media_url;
+                    msgPayload.media_type = mediaData.media_type;
+                    msgPayload.file_name = mediaData.file_name;
+                }
+
                 const { error: msgErr } = await dbClient
                     .from('messages')
-                    .insert([{
-                        conversation_id: convId,
-                        from_type: 'customer',
-                        text: messageText,
-                        via_channel: channelId
-                    }]);
+                    .insert([msgPayload]);
 
                 if (msgErr) {
-                    console.error(`❌ خطأ في حفظ الرسالة [${channelId}]:`, msgErr.message);
-                } else {
-                    console.log(`📩 تم حفظ رسالة واردة من ${senderPhone} على القناة ${channelId}`);
+                    // بديل آمن إذا لم تكن أعمدة الوسائط موجودة في الجدول
+                    await dbClient
+                        .from('messages')
+                        .insert([{
+                            conversation_id: convId,
+                            from_type: 'customer',
+                            text: mediaData ? `${plainText ? plainText + '\n' : ''}${mediaData.media_url}` : messageText,
+                            via_channel: channelId
+                        }]);
                 }
+
+                console.log(`📩 تم حفظ رسالة واردة من ${senderPhone} على القناة ${channelId}`);
             } catch (err) {
                 console.error(`❌ خطأ أثناء معالجة رسالة في قناة ${channelId}:`, err.message);
             }
@@ -204,7 +290,6 @@ async function initSelectedChannels() {
         })
         .slice(0, 2);
 
-    // ضمان وجود جلسة حتى لو لم يرجع صف من قاعدة البيانات لسبب ما
     for (const allowedId of ALLOWED_CHANNELS) {
         const found = filtered.find(c => String(c.id) === allowedId);
         if (found) {
