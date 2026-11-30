@@ -763,7 +763,47 @@
       } catch (_) {}
     }
 
-    function openMobileMediaModal(url, name, kind = 'image') {
+    function ensureFileExtension(name, kind = 'file', mimeType = '') {
+      const clean = String(name || '').trim() || 'attachment';
+      if (/\.[a-z0-9]{2,5}$/i.test(clean)) return clean;
+
+      const mt = String(mimeType || '').toLowerCase();
+      if (kind === 'pdf' || mt.includes('pdf')) return `${clean}.pdf`;
+      if (kind === 'image' || mt.startsWith('image/')) {
+        if (mt.includes('png')) return `${clean}.png`;
+        if (mt.includes('webp')) return `${clean}.webp`;
+        return `${clean}.jpg`;
+      }
+      return clean;
+    }
+
+    async function triggerDirectDownload(url, fileName = 'attachment', kind = 'file', mimeType = '') {
+      const finalName = ensureFileExtension(fileName, kind, mimeType);
+      try {
+        const res = await fetch(url);
+        if (!res.ok) throw new Error('Network error');
+        const blob = await res.blob();
+        const blobUrl = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = blobUrl;
+        a.download = finalName;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 2000);
+      } catch (_) {
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = finalName;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }
+    }
+
+    function openMobileMediaModal(url, name, kind = 'image', mimeType = '') {
       const modal = document.getElementById('mobile-media-modal');
       const body = document.getElementById('mobile-media-body');
       const title = document.getElementById('mobile-media-title');
@@ -771,19 +811,25 @@
       const dl = document.getElementById('mobile-media-download');
       if (!modal || !body) return;
 
-      const resolvedKind = kind || classifyAttachmentKind(url, '', name);
-      if (title) title.textContent = name || (resolvedKind === 'pdf' ? 'ملف PDF' : 'صورة مرفقة');
+      const resolvedKind = kind || classifyAttachmentKind(url, mimeType, name);
+      const finalName = ensureFileExtension(name, resolvedKind, mimeType);
+
+      if (title) title.textContent = finalName;
       if (openTab) openTab.href = url;
       if (dl) {
         dl.href = url;
-        dl.setAttribute('download', name || (resolvedKind === 'pdf' ? 'document.pdf' : 'image'));
+        dl.setAttribute('download', finalName);
+        dl.onclick = (e) => {
+          e.preventDefault();
+          triggerDirectDownload(url, finalName, resolvedKind, mimeType);
+        };
       }
 
       if (resolvedKind === 'pdf') {
         body.innerHTML = `
           <iframe
             src="${escapeHtml(url)}"
-            title="${escapeHtml(name || 'ملف PDF')}"
+            title="${escapeHtml(finalName)}"
             class="w-full h-[66dvh] rounded-lg border border-slate-200 bg-white"
           ></iframe>
         `;
@@ -791,7 +837,7 @@
         body.innerHTML = `
           <img
             src="${escapeHtml(url)}"
-            alt="${escapeHtml(name || 'مرفق')}"
+            alt="${escapeHtml(finalName)}"
             class="max-h-[66dvh] w-auto rounded-lg object-contain"
           />
         `;
@@ -821,8 +867,9 @@
         return `<div class="whitespace-pre-wrap break-words">${escapeHtml(rawText || 'رسالة مرفقة أو وسائط')}</div>`;
       }
 
-      const fileName = m.file_name || decodeURIComponent(finalUrl.split('/').pop()?.split('?')[0] || 'مرفق');
-      const kind = classifyAttachmentKind(finalUrl, mediaType, fileName);
+      const rawName = m.file_name || decodeURIComponent(finalUrl.split('/').pop()?.split('?')[0] || 'مرفق');
+      const kind = classifyAttachmentKind(finalUrl, mediaType, rawName);
+      const fileName = ensureFileExtension(rawName, kind, mediaType);
 
       if (kind === 'file' && finalUrl.startsWith('http')) {
         inspectRemoteAttachmentKind(finalUrl);
@@ -831,6 +878,7 @@
       const caption = rawText.replace(finalUrl, '').trim();
       const safeUrl = escapeHtml(finalUrl);
       const safeName = escapeHtml(fileName);
+      const safeMime = escapeHtml(mediaType);
       const safeCaption = caption ? `<div class="whitespace-pre-wrap break-words">${escapeHtml(caption)}</div>` : '';
 
       if (kind === 'image') {
@@ -839,13 +887,18 @@
             <img
               src="${safeUrl}"
               alt="${safeName}"
-              onclick="openMobileMediaModal('${safeUrl}', '${safeName}', 'image')"
+              onclick="openMobileMediaModal('${safeUrl}', '${safeName}', 'image', '${safeMime}')"
               class="max-h-60 w-auto max-w-full rounded-xl object-cover cursor-pointer border border-black/10"
               loading="lazy"
             />
             <div class="flex items-center justify-between gap-2 text-[11px] ${isAgent ? 'text-slate-200' : 'text-slate-500'}">
               <span class="truncate">${safeName}</span>
-              <a href="${safeUrl}" download="${safeName}" target="_blank" rel="noopener noreferrer" class="underline font-bold shrink-0">تحميل</a>
+              <a
+                href="${safeUrl}"
+                download="${safeName}"
+                onclick="event.preventDefault(); triggerDirectDownload('${safeUrl}', '${safeName}', 'image', '${safeMime}')"
+                class="underline font-bold shrink-0"
+              >تحميل</a>
             </div>
             ${safeCaption}
           </div>
@@ -858,7 +911,7 @@
             <div class="flex items-center justify-between gap-3 p-2.5 rounded-xl border ${isAgent ? 'bg-white/10 border-white/20 text-white' : 'bg-slate-50 border-slate-200 text-slate-800'}">
               <button
                 type="button"
-                onclick="openMobileMediaModal('${safeUrl}', '${safeName}', 'pdf')"
+                onclick="openMobileMediaModal('${safeUrl}', '${safeName}', 'pdf', '${safeMime}')"
                 class="flex items-center gap-3 min-w-0 flex-1 text-right cursor-pointer"
               >
                 <i class="fa-solid fa-file-pdf text-rose-500 text-lg shrink-0"></i>
@@ -867,7 +920,12 @@
                   <div class="text-[10px] opacity-75">اضغط لمعاينة ملف PDF</div>
                 </div>
               </button>
-              <a href="${safeUrl}" download="${safeName}" target="_blank" rel="noopener noreferrer" class="underline text-[11px] font-bold shrink-0">تحميل</a>
+              <a
+                href="${safeUrl}"
+                download="${safeName}"
+                onclick="event.preventDefault(); triggerDirectDownload('${safeUrl}', '${safeName}', 'pdf', '${safeMime}')"
+                class="underline text-[11px] font-bold shrink-0"
+              >تحميل</a>
             </div>
             ${safeCaption}
           </div>
@@ -879,7 +937,7 @@
           <div class="flex items-center justify-between gap-3 p-2.5 rounded-xl border ${isAgent ? 'bg-white/10 border-white/20 text-white' : 'bg-slate-50 border-slate-200 text-slate-800'}">
             <button
               type="button"
-              onclick="openMobileMediaModal('${safeUrl}', '${safeName}', 'file')"
+              onclick="openMobileMediaModal('${safeUrl}', '${safeName}', 'file', '${safeMime}')"
               class="flex items-center gap-3 min-w-0 flex-1 text-right cursor-pointer"
             >
               <i class="fa-solid fa-file-lines text-base shrink-0"></i>
@@ -888,7 +946,12 @@
                 <div class="text-[10px] opacity-75">مستند مرفق</div>
               </div>
             </button>
-            <a href="${safeUrl}" download="${safeName}" target="_blank" rel="noopener noreferrer" class="underline text-[11px] font-bold shrink-0">تحميل</a>
+            <a
+              href="${safeUrl}"
+              download="${safeName}"
+              onclick="event.preventDefault(); triggerDirectDownload('${safeUrl}', '${safeName}', 'file', '${safeMime}')"
+              class="underline text-[11px] font-bold shrink-0"
+            >تحميل</a>
           </div>
           ${safeCaption}
         </div>
