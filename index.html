@@ -403,12 +403,126 @@
     let channels = [];
     let conversations = [];
     let allAgents = [];
+    let QA_BANK = [];
     let selectedChannel = 'all';
     let activeConversationId = null;
     let replyChannelId = '';
     let liveWaStatus = { connected: false, phone: '', sessions: [] };
     let isMobileChatView = false;
     let failCountWa = 0;
+
+    const STOP_WORDS_AR = new Set([
+      'ما', 'هي', 'هو', 'هل', 'كم', 'كيف', 'متى', 'اين', 'من', 'في', 'على', 'عن', 'الى', 'إلى',
+      'مع', 'او', 'أو', 'و', 'ان', 'أن', 'لدي', 'لديكم', 'عندكم', 'الجمعية', 'جمعية', 'غدق', 'يتم', 'يمكن'
+    ]);
+
+    function normalizeArabicText(text) {
+      return String(text || '')
+        .toLowerCase()
+        .replace(/[أإآ]/g, 'ا')
+        .replace(/ى/g, 'ي')
+        .replace(/ة/g, 'ه')
+        .replace(/[^\u0600-\u06FFa-z0-9\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    }
+
+    function tokenizeArabic(text) {
+      return normalizeArabicText(text)
+        .split(' ')
+        .filter(w => w.length >= 2 && !STOP_WORDS_AR.has(w));
+    }
+
+    async function loadQaBank() {
+      try {
+        const res = await fetch('./qa_bank.json', { cache: 'no-store' });
+        if (res.ok) {
+          const data = await res.json();
+          if (Array.isArray(data)) QA_BANK = data;
+        }
+      } catch (err) {
+        console.warn('تعذر تحميل qa_bank.json:', err.message);
+      }
+    }
+
+    function getSuggestedRepliesForConversation(conv) {
+      const msgs = Array.isArray(conv?.messages) ? conv.messages : [];
+      const lastCustomerMsg = [...msgs].reverse().find(m => m.from_type !== 'agent');
+      const rawQuestion = lastCustomerMsg?.text || '';
+      const normQuery = normalizeArabicText(rawQuestion);
+
+      if (!normQuery || QA_BANK.length === 0) {
+        return [
+          { q: 'ترحيب عام', a: 'حياك الله في جمعية غدق لسقيا الماء، يسعدنا تواصلك معنا. كيف نقدر نخدمك؟' },
+          { q: 'أرقام التواصل', a: 'يمكن التواصل مع جمعية غدق عبر الرقم العام: 0539677796' }
+        ];
+      }
+
+      const queryTokens = tokenizeArabic(rawQuestion);
+      const scored = [];
+
+      for (const item of QA_BANK) {
+        const normQ = normalizeArabicText(item.q);
+        if (!normQ) continue;
+
+        let score = 0;
+        if (normQ.includes(normQuery) || normQuery.includes(normQ)) {
+          score += 10;
+        }
+
+        const qTokens = tokenizeArabic(item.q);
+        for (const qt of queryTokens) {
+          if (qTokens.some(t => t === qt || (qt.length >= 4 && t.includes(qt)) || (t.length >= 4 && qt.includes(t)))) {
+            score += 3;
+          }
+        }
+
+        if (score > 0) {
+          scored.push({ ...item, score });
+        }
+      }
+
+      scored.sort((a, b) => b.score - a.score);
+
+      if (scored.length > 0) {
+        return scored.slice(0, 4);
+      }
+
+      return [
+        { q: 'استلام الاستفسار', a: 'حياك الله في جمعية غدق، تم استلام استفسارك وسنفيدك بالتفاصيل خلال لحظات.' },
+        { q: 'رقم خدمة العملاء', a: 'للتواصل مع الجمعية يرجى الاتصال على 0539677796' }
+      ];
+    }
+
+    function applySuggestedReply(replyText) {
+      const input = document.getElementById('reply-input');
+      if (!input) return;
+      input.value = replyText;
+      input.focus();
+    }
+
+    function renderSuggestedReplies(conv) {
+      const bar = document.getElementById('suggested-replies-bar');
+      if (!bar) return;
+
+      const suggestions = getSuggestedRepliesForConversation(conv);
+      bar.innerHTML = `
+        <span class="text-[11px] font-bold text-slate-500 ml-1">
+          <i class="fa-solid fa-wand-magic-sparkles text-emerald-600 ml-1"></i>ردود مقترحة:
+        </span>
+        ${suggestions.map(item => `
+          <button
+            type="button"
+            data-reply="${encodeURIComponent(item.a)}"
+            onclick="applySuggestedReply(decodeURIComponent(this.dataset.reply))"
+            class="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-full px-3 py-1 text-[11px] font-bold transition cursor-pointer max-w-xs truncate"
+            title="${escapeHtml(item.a)}"
+          >
+            ${escapeHtml(item.q)}
+          </button>
+        `).join('')}
+      `;
+    }
 
     function syncAdminVisibility() {
       const isAdmin = Boolean(currentUser && currentUser.is_admin);
@@ -709,6 +823,8 @@
       document.getElementById('current-user-role').textContent = currentUser.role;
       document.getElementById('current-user-avatar').textContent = currentUser.name.charAt(0);
 
+      await loadQaBank();
+
       const { data: chData } = await dbClient.from('channels').select('*');
       if (chData && chData.length > 0) channels = chData;
 
@@ -912,6 +1028,7 @@
         </div>
 
         <div class="p-3 sm:p-4 bg-white border-t border-slate-200 shrink-0">
+          <div id="suggested-replies-bar" class="mb-2.5 flex flex-wrap items-center gap-1.5"></div>
           <form onsubmit="sendReply(event); return false;" class="flex gap-2">
             <input type="text" id="reply-input" placeholder="اكتب ردك هنا..." class="flex-1 bg-slate-50 border border-slate-300 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:border-emerald-600" required />
             <button type="submit" class="bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-5 sm:px-6 py-2.5 rounded-xl text-sm cursor-pointer shrink-0">إرسال</button>
@@ -920,6 +1037,7 @@
       `;
       const container = document.getElementById('messages-container');
       if (container) container.scrollTop = container.scrollHeight;
+      renderSuggestedReplies(conv);
     }
 
     async function toggleStatus(convId, field) {
