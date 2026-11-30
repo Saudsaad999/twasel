@@ -7,6 +7,7 @@
   <script src="https://cdn.tailwindcss.com"></script>
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" />
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
   <link rel="stylesheet" href="./style.css" />
 </head>
 <body class="bg-slate-100 text-slate-800 h-dvh overflow-hidden flex flex-col">
@@ -70,6 +71,11 @@
       </div>
 
       <div class="flex items-center gap-1.5 sm:gap-3 shrink-0">
+        <button type="button" onclick="exportQuestionsToExcel()" title="تصدير الأسئلة مع رقم المرسل إلى Excel" class="bg-emerald-700 hover:bg-emerald-600 text-white px-2.5 sm:px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer">
+          <i class="fa-solid fa-file-excel"></i>
+          <span class="hidden md:inline">تصدير Excel</span>
+        </button>
+
         <a id="admin-qr-btn" href="https://twasel.onrender.com/qr" target="_blank" rel="noopener noreferrer" title="ربط أجهزة الواتساب عبر QR" class="bg-slate-800 hover:bg-slate-700 text-emerald-400 px-2.5 sm:px-3.5 py-2 rounded-xl text-xs font-bold transition hidden items-center gap-1.5">
           <i class="fa-solid fa-qrcode"></i>
           <span class="hidden md:inline">ربط جهاز</span>
@@ -426,6 +432,7 @@
     const SUPABASE_KEY = 'sb_publishable_wEj9ef1Qkvfqx2OlVxikVA_m4p4Ubz3';
     const WA_SERVER_URL = 'https://twasel.onrender.com';
     const STORAGE_BUCKET = 'chat-attachments';
+    const QUESTIONS_TABLE = 'incoming_questions';
     const dbClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 
     let currentUser = null;
@@ -433,6 +440,7 @@
     let conversations = [];
     let allAgents = [];
     let QA_BANK = [];
+    let loggedQuestions = [];
     let selectedChannel = 'all';
     let activeConversationId = null;
     let replyChannelId = '';
@@ -441,6 +449,7 @@
     let failCountWa = 0;
     let pendingAttachment = null;
     const detectedKindCache = new Map();
+    const syncedMessageIds = new Set();
 
     const STOP_WORDS_AR = new Set([
       'ما', 'هي', 'هو', 'هل', 'كم', 'كيف', 'متى', 'اين', 'من', 'في', 'على', 'عن', 'الى', 'إلى',
@@ -474,6 +483,134 @@
       } catch (err) {
         console.warn('تعذر تحميل qa_bank.json:', err.message);
       }
+    }
+
+    async function fetchLoggedQuestions() {
+      try {
+        const { data, error } = await dbClient
+          .from(QUESTIONS_TABLE)
+          .select('*')
+          .order('created_at', { ascending: false });
+        if (!error && Array.isArray(data)) {
+          loggedQuestions = data;
+          data.forEach(item => {
+            if (item.message_id) syncedMessageIds.add(String(item.message_id));
+          });
+        }
+      } catch (_) {}
+    }
+
+    async function syncIncomingQuestionsToDb(convList) {
+      const rowsToInsert = [];
+
+      for (const conv of (convList || [])) {
+        const msgs = Array.isArray(conv.messages) ? conv.messages : [];
+        for (const m of msgs) {
+          if (m.from_type === 'agent') continue;
+          const qText = String(m.text || m.file_name || '').trim();
+          if (!qText) continue;
+
+          const msgKey = m.id
+            ? `msg_${m.id}`
+            : `conv_${conv.id}_${m.created_at || ''}_${qText.slice(0, 30)}`;
+
+          if (syncedMessageIds.has(msgKey)) continue;
+          syncedMessageIds.add(msgKey);
+
+          rowsToInsert.push({
+            message_id: msgKey,
+            conversation_id: conv.id,
+            ticket: conv.ticket || '',
+            sender_name: conv.sender_name || 'عميل',
+            sender_contact: conv.sender_contact || '',
+            channel_id: conv.channel_id || '',
+            question_text: qText,
+            created_at: m.created_at || conv.updated_at || new Date().toISOString()
+          });
+        }
+      }
+
+      if (rowsToInsert.length === 0) return;
+
+      try {
+        const { error } = await dbClient
+          .from(QUESTIONS_TABLE)
+          .upsert(rowsToInsert, { onConflict: 'message_id', ignoreDuplicates: true });
+
+        if (!error) {
+          await fetchLoggedQuestions();
+        } else {
+          loggedQuestions = [...rowsToInsert.reverse(), ...loggedQuestions];
+        }
+      } catch (_) {
+        loggedQuestions = [...rowsToInsert.reverse(), ...loggedQuestions];
+      }
+    }
+
+    function exportQuestionsToExcel() {
+      if (typeof XLSX === 'undefined') {
+        alert('مكتبة تصدير Excel لم يتم تحميلها بعد');
+        return;
+      }
+
+      const allowedIds = getAllowedChannels().map(c => c.id);
+      let sourceRows = (loggedQuestions || []).filter(q => !q.channel_id || allowedIds.includes(q.channel_id));
+
+      if (!sourceRows || sourceRows.length === 0) {
+        const fallbackRows = [];
+        for (const conv of (conversations || [])) {
+          if (!allowedIds.includes(conv.channel_id)) continue;
+          for (const m of (conv.messages || [])) {
+            if (m.from_type === 'agent') continue;
+            const qText = String(m.text || m.file_name || '').trim();
+            if (!qText) continue;
+            fallbackRows.push({
+              ticket: conv.ticket || '',
+              sender_name: conv.sender_name || 'عميل',
+              sender_contact: conv.sender_contact || '',
+              channel_id: conv.channel_id || '',
+              question_text: qText,
+              created_at: m.created_at || conv.updated_at || ''
+            });
+          }
+        }
+        sourceRows = fallbackRows;
+      }
+
+      if (!sourceRows || sourceRows.length === 0) {
+        alert('لا توجد أسئلة واردة لتصديرها');
+        return;
+      }
+
+      const excelRows = sourceRows.map((row, idx) => {
+        const ch = channels.find(c => String(c.id) === String(row.channel_id));
+        const dateFormatted = row.created_at ? new Date(row.created_at).toLocaleString('ar-SA') : '';
+        return {
+          'م': idx + 1,
+          'رقم المرسل': row.sender_contact || '',
+          'اسم المرسل': row.sender_name || 'عميل',
+          'السؤال / الرسالة': row.question_text || '',
+          'القناة': ch ? `${ch.name} (${ch.value})` : (row.channel_id || ''),
+          'رقم التذكرة': row.ticket || '',
+          'التاريخ والوقت': dateFormatted
+        };
+      });
+
+      const worksheet = XLSX.utils.json_to_sheet(excelRows);
+      worksheet['!cols'] = [
+        { wch: 6 },
+        { wch: 18 },
+        { wch: 22 },
+        { wch: 50 },
+        { wch: 24 },
+        { wch: 14 },
+        { wch: 24 }
+      ];
+
+      const workbook = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(workbook, worksheet, 'الأسئلة الواردة');
+      const fileStamp = new Date().toISOString().slice(0, 10);
+      XLSX.writeFile(workbook, `الاسئلة_الواردة_${fileStamp}.xlsx`);
     }
 
     function openQuickRepliesModal() {
@@ -721,10 +858,10 @@
 
     function escapeHtml(str) {
       return String(str || '')
-        .replace(/&/g, '&')
-        .replace(/</g, '<')
-        .replace(/>/g, '>')
-        .replace(/"/g, '"');
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
     }
 
     function classifyAttachmentKind(url, mimeType = '', fileName = '') {
@@ -1141,6 +1278,7 @@
       document.getElementById('current-user-avatar').textContent = currentUser.name.charAt(0);
 
       await loadQaBank();
+      await fetchLoggedQuestions();
 
       const { data: chData } = await dbClient.from('channels').select('*');
       if (chData && chData.length > 0) channels = chData;
@@ -1166,6 +1304,7 @@
 
       if (!error && data) {
         conversations = data;
+        await syncIncomingQuestionsToDb(conversations);
         if (!activeConversationId && conversations.length > 0) {
           activeConversationId = conversations[0].id;
           replyChannelId = conversations[0].channel_id;
