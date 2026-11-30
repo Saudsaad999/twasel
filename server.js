@@ -19,13 +19,10 @@ const SUPABASE_URL = process.env.SUPABASE_URL || 'https://veeydctazdsjbcbymrbb.s
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY || 'sb_publishable_wEj9ef1Qkvfqx2OlVxikVA_m4p4Ubz3';
 const dbClient = createClient(SUPABASE_URL, SUPABASE_KEY);
 
-// إعداد Cloudinary (يقرأ CLOUDINARY_URL تلقائياً من Environment Variables)
+// إعداد Cloudinary (يقرأ CLOUDINARY_URL من متغيرات البيئة في Render)
 cloudinary.config({ secure: true });
 
-// تشغيل القناتين المحدتين فقط
-const ALLOWED_CHANNELS = ['p1', 'p2'];
-
-// تخزين جلسات القناتين
+// تخزين جلسات جميع قنوات الجوال الديناميكية (p1, p2, p3, p4...)
 const sessions = {};
 
 function normalizePhone(val) {
@@ -91,7 +88,7 @@ async function extractAndUploadWaMedia(msgContent) {
 }
 
 async function startSessionForChannel(channel) {
-    const channelId = channel.id;
+    const channelId = String(channel.id).trim();
     if (!sessions[channelId]) {
         sessions[channelId] = {
             id: channelId,
@@ -189,7 +186,6 @@ async function startSessionForChannel(channel) {
                 const messageText = plainText || (mediaData ? mediaData.media_url : 'رسالة مرفقة أو وسائط');
                 const pushName = msg.pushName || `عميل واتساب (${senderPhone})`;
 
-                // البحث عن محادثة لنفس المرسل على نفس القناة تحديداً
                 let { data: convs, error: convErr } = await dbClient
                     .from('conversations')
                     .select('*')
@@ -253,7 +249,6 @@ async function startSessionForChannel(channel) {
                     .insert([msgPayload]);
 
                 if (msgErr) {
-                    // بديل آمن إذا لم تكن أعمدة الوسائط موجودة في الجدول
                     await dbClient
                         .from('messages')
                         .insert([{
@@ -272,36 +267,46 @@ async function startSessionForChannel(channel) {
     });
 }
 
-async function initSelectedChannels() {
-    const { data: channels, error } = await dbClient
+async function syncPhoneChannelsFromDb() {
+    const { data: phoneChannels, error } = await dbClient
         .from('channels')
         .select('*')
         .eq('type', 'phone');
 
-    if (error || !channels) {
-        console.error('❌ تعذر جلب القنوات من Supabase:', error?.message);
-        return;
+    if (error || !Array.isArray(phoneChannels)) {
+        console.error('❌ تعذر جلب قنوات الجوال من Supabase:', error?.message);
+        return [];
     }
 
-    const filtered = channels
-        .filter(ch => {
-            const cleanVal = normalizePhone(ch.value);
-            return ALLOWED_CHANNELS.includes(String(ch.id)) || ALLOWED_CHANNELS.includes(cleanVal);
-        })
-        .slice(0, 2);
+    const activeIds = [];
 
-    for (const allowedId of ALLOWED_CHANNELS) {
-        const found = filtered.find(c => String(c.id) === allowedId);
-        if (found) {
-            await startSessionForChannel(found);
+    for (const ch of phoneChannels) {
+        if (!ch || !ch.id) continue;
+        const channelId = String(ch.id).trim();
+        if (!channelId) continue;
+
+        activeIds.push(channelId);
+        const formattedExpected = formatSaudiPhone(ch.value);
+
+        if (!sessions[channelId]) {
+            await startSessionForChannel({
+                id: channelId,
+                name: ch.name || channelId,
+                value: ch.value || ''
+            });
         } else {
-            await startSessionForChannel({ id: allowedId, name: allowedId, value: '' });
+            sessions[channelId].name = ch.name || channelId;
+            sessions[channelId].expectedPhone = formattedExpected;
         }
     }
+
+    return activeIds;
 }
 
-// عرض قائمة القناتين وروابط مسح الباركود لكل قناة
-app.get('/qr', (req, res) => {
+// عرض قائمة جميع القنوات المفعّلة وروابط مسح الباركود لكل قناة
+app.get('/qr', async (req, res) => {
+    await syncPhoneChannelsFromDb();
+
     const rows = Object.values(sessions).map(s => `
         <tr>
             <td style="padding:10px;border:1px solid #cbd5e1;">${s.id}</td>
@@ -318,10 +323,10 @@ app.get('/qr', (req, res) => {
         <head>
             <meta charset="UTF-8" />
             <meta http-equiv="refresh" content="10" />
-            <title>ربط قنوات الواتساب (p1 و p2)</title>
+            <title>ربط قنوات الواتساب</title>
         </head>
         <body style="font-family:Arial,sans-serif;padding:30px;background:#f8fafc;color:#0f172a;">
-            <h2>ربط قنوات الواتساب المفعّلة (p1 و p2)</h2>
+            <h2>ربط قنوات الواتساب المفعّلة</h2>
             <table style="border-collapse:collapse;width:100%;background:#fff;">
                 <thead>
                     <tr style="background:#f1f5f9;">
@@ -339,9 +344,14 @@ app.get('/qr', (req, res) => {
     `);
 });
 
-// باركود مستقل لكل قناة (مثل /qr/p1 أو /qr/p2)
+// باركود مستقل لكل قناة (مثل /qr/p1 أو /qr/p2 أو /qr/p3 أو /qr/p4)
 app.get('/qr/:channelId', async (req, res) => {
-    const session = sessions[req.params.channelId];
+    const channelId = String(req.params.channelId || '').trim();
+    if (!sessions[channelId]) {
+        await syncPhoneChannelsFromDb();
+    }
+
+    const session = sessions[channelId];
     if (!session) {
         return res.status(404).send('القناة غير مفعّلة أو غير موجودة');
     }
@@ -398,10 +408,18 @@ app.get('/qr/:channelId', async (req, res) => {
     `);
 });
 
-// حالة القناتين (متوافق مع الواجهة الحالية ويعرض تفاصيل كل قناة)
+// مزامنة القنوات الجديدة فوراً عند إضافتها من لوحة التحكم
+app.post('/sync-channels', async (req, res) => {
+    try {
+        const activeIds = await syncPhoneChannelsFromDb();
+        res.json({ success: true, activeChannels: activeIds });
+    } catch (err) {
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// حالة جميع القنوات الفعّالة
 app.get('/status', (req, res) => {
-    const p1 = sessions['p1'];
-    const p2 = sessions['p2'];
     const list = Object.values(sessions).map(s => ({
         channelId: s.id,
         name: s.name,
@@ -409,18 +427,24 @@ app.get('/status', (req, res) => {
         phone: s.connectedPhone
     }));
 
+    const channelsMap = {};
+    for (const s of list) {
+        channelsMap[s.channelId] = {
+            connected: s.connected,
+            phone: s.phone
+        };
+    }
+
+    const firstConnected = list.find(x => x.connected);
     res.json({
-        connected: list.some(x => x.connected),
-        phone: (p1 && p1.connectedPhone) || (list.find(x => x.connected)?.phone) || '',
-        channels: {
-            p1: { connected: Boolean(p1?.isConnected), phone: p1?.connectedPhone || '' },
-            p2: { connected: Boolean(p2?.isConnected), phone: p2?.connectedPhone || '' }
-        },
+        connected: Boolean(firstConnected),
+        phone: (sessions['p1']?.connectedPhone) || (firstConnected?.phone) || '',
+        channels: channelsMap,
         sessions: list
     });
 });
 
-// إرسال رسالة من القناة المحددة (channelId) أو من أول قناة متصلة إذا لم يُمرر channelId
+// إرسال رسالة من القناة المحددة (channelId) أو من أول قناة متصلة
 app.post('/send-whatsapp', async (req, res) => {
     const { phone, message, channelId } = req.body;
     const session = (channelId && sessions[channelId]) || Object.values(sessions).find(s => s.isConnected);
@@ -467,6 +491,6 @@ app.post('/send-whatsapp', async (req, res) => {
 });
 
 app.listen(PORT, () => {
-    console.log(`🚀 خادم تواصلنا (p1 و p2) شغال على البورت ${PORT}`);
-    initSelectedChannels();
+    console.log(`🚀 خادم تواصلنا شغال على البورت ${PORT}`);
+    syncPhoneChannelsFromDb();
 });
