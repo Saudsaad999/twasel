@@ -149,23 +149,51 @@
     </div>
   </div>
 
-  <!-- نافذة معاينة الصورة -->
+  <!-- نافذة معاينة الصورة أو PDF -->
   <div id="mobile-media-modal" onclick="closeMobileMediaModal()" class="fixed inset-0 bg-slate-950/90 z-50 hidden items-center justify-center p-4">
-    <div onclick="event.stopPropagation()" class="bg-white rounded-2xl shadow-2xl max-w-2xl w-full p-4 space-y-3">
+    <div onclick="event.stopPropagation()" class="bg-white rounded-2xl shadow-2xl max-w-4xl w-full p-4 space-y-3">
       <div class="flex items-center justify-between border-b border-slate-100 pb-2">
-        <span id="mobile-media-title" class="text-xs font-bold text-slate-700 truncate">صورة مرفقة</span>
+        <span id="mobile-media-title" class="text-xs font-bold text-slate-700 truncate">مرفق</span>
         <button type="button" onclick="closeMobileMediaModal()" class="text-slate-500 hover:text-slate-900 font-bold text-sm px-2 py-1 cursor-pointer">
           <i class="fa-solid fa-xmark"></i>
         </button>
       </div>
-      <div class="bg-slate-100 rounded-xl p-2 flex items-center justify-center max-h-[70dvh] overflow-auto">
-        <img id="mobile-media-img" src="" alt="مرفق" class="max-h-[65dvh] w-auto rounded-lg object-contain" />
-      </div>
-      <div class="flex justify-end">
+      <div id="mobile-media-body" class="bg-slate-100 rounded-xl p-2 flex items-center justify-center min-h-[45dvh] max-h-[72dvh] overflow-auto"></div>
+      <div class="flex items-center justify-end gap-2">
+        <a id="mobile-media-open-tab" href="#" target="_blank" rel="noopener noreferrer" class="bg-slate-200 hover:bg-slate-300 text-slate-800 text-xs font-bold px-4 py-2 rounded-xl">
+          فتح في نافذة جديدة
+        </a>
         <a id="mobile-media-download" href="#" download target="_blank" rel="noopener noreferrer" class="bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold px-4 py-2 rounded-xl">
-          تحميل الصورة
+          تحميل الملف
         </a>
       </div>
+    </div>
+  </div>
+
+  <!-- نافذة قائمة الردود السريعة مع البحث -->
+  <div id="quick-replies-modal" onclick="closeQuickRepliesModal()" class="fixed inset-0 bg-slate-950/75 z-50 hidden items-center justify-center p-4">
+    <div onclick="event.stopPropagation()" class="bg-white rounded-2xl shadow-2xl w-full max-w-2xl p-5 space-y-4 max-h-[88dvh] flex flex-col">
+      <div class="flex items-center justify-between border-b pb-3">
+        <h3 class="text-sm sm:text-base font-extrabold text-slate-900">
+          <i class="fa-solid fa-bolt text-emerald-600 ml-2"></i>قائمة الردود السريعة
+        </h3>
+        <button type="button" onclick="closeQuickRepliesModal()" class="text-slate-400 hover:text-slate-700 text-sm font-bold cursor-pointer">
+          <i class="fa-solid fa-xmark text-lg"></i>
+        </button>
+      </div>
+
+      <div class="relative">
+        <i class="fa-solid fa-magnifying-glass text-slate-400 text-xs absolute right-3.5 top-1/2 -translate-y-1/2"></i>
+        <input
+          type="text"
+          id="quick-replies-search"
+          oninput="renderQuickRepliesList()"
+          placeholder="ابحث في الأسئلة أو الإجابات (مثال: صهريج، برادة، تطوع، حساب، توصيل)..."
+          class="w-full bg-slate-50 border border-slate-300 rounded-xl pr-9 pl-4 py-2.5 text-xs focus:outline-none focus:border-emerald-600"
+        />
+      </div>
+
+      <div id="quick-replies-list" class="flex-1 overflow-y-auto space-y-2 pr-1"></div>
     </div>
   </div>
 
@@ -397,6 +425,7 @@
     const SUPABASE_URL = 'https://veeydctazdsjbcbymrbb.supabase.co';
     const SUPABASE_KEY = 'sb_publishable_wEj9ef1Qkvfqx2OlVxikVA_m4p4Ubz3';
     const WA_SERVER_URL = 'https://twasel.onrender.com';
+    const STORAGE_BUCKET = 'chat-attachments';
     const dbClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 
     let currentUser = null;
@@ -410,6 +439,8 @@
     let liveWaStatus = { connected: false, phone: '', sessions: [] };
     let isMobileChatView = false;
     let failCountWa = 0;
+    let pendingAttachment = null;
+    const detectedKindCache = new Map();
 
     const STOP_WORDS_AR = new Set([
       'ما', 'هي', 'هو', 'هل', 'كم', 'كيف', 'متى', 'اين', 'من', 'في', 'على', 'عن', 'الى', 'إلى',
@@ -443,6 +474,63 @@
       } catch (err) {
         console.warn('تعذر تحميل qa_bank.json:', err.message);
       }
+    }
+
+    function openQuickRepliesModal() {
+      const modal = document.getElementById('quick-replies-modal');
+      const search = document.getElementById('quick-replies-search');
+      if (!modal) return;
+      if (search) search.value = '';
+      renderQuickRepliesList();
+      modal.classList.remove('hidden');
+      modal.classList.add('flex');
+      if (search) setTimeout(() => search.focus(), 50);
+    }
+
+    function closeQuickRepliesModal() {
+      const modal = document.getElementById('quick-replies-modal');
+      if (!modal) return;
+      modal.classList.add('hidden');
+      modal.classList.remove('flex');
+    }
+
+    function selectQuickReplyItem(answerText) {
+      applySuggestedReply(answerText);
+      closeQuickRepliesModal();
+    }
+
+    function renderQuickRepliesList() {
+      const container = document.getElementById('quick-replies-list');
+      if (!container) return;
+
+      const rawQuery = (document.getElementById('quick-replies-search')?.value || '').trim();
+      const normQuery = normalizeArabicText(rawQuery);
+      const tokens = tokenizeArabic(rawQuery);
+
+      const items = QA_BANK.filter(item => {
+        if (!normQuery) return true;
+        const normQ = normalizeArabicText(item.q);
+        const normA = normalizeArabicText(item.a);
+        if (normQ.includes(normQuery) || normA.includes(normQuery)) return true;
+        return tokens.some(t => normQ.includes(t) || normA.includes(t));
+      });
+
+      if (items.length === 0) {
+        container.innerHTML = `<div class="p-8 text-center text-slate-400 text-xs">لا توجد ردود مطابقة لبحثك</div>`;
+        return;
+      }
+
+      container.innerHTML = items.map(item => `
+        <button
+          type="button"
+          data-reply="${encodeURIComponent(item.a)}"
+          onclick="selectQuickReplyItem(decodeURIComponent(this.dataset.reply))"
+          class="w-full text-right bg-slate-50 hover:bg-emerald-50/80 border border-slate-200 hover:border-emerald-300 rounded-xl p-3 transition cursor-pointer block space-y-1"
+        >
+          <div class="text-xs font-extrabold text-slate-900">${escapeHtml(item.q)}</div>
+          <div class="text-xs text-slate-600 leading-relaxed whitespace-pre-wrap">${escapeHtml(item.a)}</div>
+        </button>
+      `).join('');
     }
 
     function getSuggestedRepliesForConversation(conv) {
@@ -507,9 +595,14 @@
 
       const suggestions = getSuggestedRepliesForConversation(conv);
       bar.innerHTML = `
-        <span class="text-[11px] font-bold text-slate-500 ml-1">
-          <i class="fa-solid fa-wand-magic-sparkles text-emerald-600 ml-1"></i>ردود مقترحة:
-        </span>
+        <button
+          type="button"
+          onclick="openQuickRepliesModal()"
+          class="bg-slate-900 hover:bg-slate-800 text-white rounded-full px-3 py-1 text-[11px] font-bold transition cursor-pointer inline-flex items-center gap-1.5 shrink-0"
+        >
+          <i class="fa-solid fa-list-ul text-emerald-400"></i>
+          <span>قائمة الردود (${QA_BANK.length})</span>
+        </button>
         ${suggestions.map(item => `
           <button
             type="button"
@@ -634,24 +727,84 @@
         .replace(/"/g, '"');
     }
 
-    function openMobileMediaModal(url, name) {
+    function classifyAttachmentKind(url, mimeType = '', fileName = '') {
+      const mt = String(mimeType || '').toLowerCase();
+      const fn = String(fileName || '').toLowerCase();
+      const cleanUrl = String(url || '').split('?')[0].toLowerCase();
+
+      if (mt.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp|heic|heif)$/i.test(fn) || /\.(png|jpe?g|gif|webp|bmp|heic|heif)$/i.test(cleanUrl)) {
+        return 'image';
+      }
+      if (mt.includes('pdf') || fn.endsWith('.pdf') || cleanUrl.endsWith('.pdf')) {
+        return 'pdf';
+      }
+      if (detectedKindCache.has(url)) {
+        return detectedKindCache.get(url);
+      }
+      return 'file';
+    }
+
+    async function inspectRemoteAttachmentKind(url) {
+      if (!url || detectedKindCache.has(url)) return;
+      try {
+        const res = await fetch(url, { method: 'GET', headers: { Range: 'bytes=0-8' } });
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        const cd = (res.headers.get('content-disposition') || '').toLowerCase();
+        const buf = new Uint8Array(await res.arrayBuffer());
+
+        let kind = 'file';
+        if (ct.startsWith('image/') || (buf[0] === 0xFF && buf[1] === 0xD8) || (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47)) {
+          kind = 'image';
+        } else if (ct.includes('pdf') || cd.includes('.pdf') || (buf[0] === 0x25 && buf[1] === 0x50 && buf[2] === 0x44 && buf[3] === 0x46)) {
+          kind = 'pdf';
+        }
+        detectedKindCache.set(url, kind);
+        renderChatArea();
+      } catch (_) {}
+    }
+
+    function openMobileMediaModal(url, name, kind = 'image') {
       const modal = document.getElementById('mobile-media-modal');
-      const img = document.getElementById('mobile-media-img');
+      const body = document.getElementById('mobile-media-body');
       const title = document.getElementById('mobile-media-title');
+      const openTab = document.getElementById('mobile-media-open-tab');
       const dl = document.getElementById('mobile-media-download');
-      if (!modal || !img) return;
-      img.src = url;
-      if (title) title.textContent = name || 'صورة مرفقة';
+      if (!modal || !body) return;
+
+      const resolvedKind = kind || classifyAttachmentKind(url, '', name);
+      if (title) title.textContent = name || (resolvedKind === 'pdf' ? 'ملف PDF' : 'صورة مرفقة');
+      if (openTab) openTab.href = url;
       if (dl) {
         dl.href = url;
-        dl.setAttribute('download', name || 'image');
+        dl.setAttribute('download', name || (resolvedKind === 'pdf' ? 'document.pdf' : 'image'));
       }
+
+      if (resolvedKind === 'pdf') {
+        body.innerHTML = `
+          <iframe
+            src="${escapeHtml(url)}"
+            title="${escapeHtml(name || 'ملف PDF')}"
+            class="w-full h-[66dvh] rounded-lg border border-slate-200 bg-white"
+          ></iframe>
+        `;
+      } else {
+        body.innerHTML = `
+          <img
+            src="${escapeHtml(url)}"
+            alt="${escapeHtml(name || 'مرفق')}"
+            class="max-h-[66dvh] w-auto rounded-lg object-contain"
+          />
+        `;
+      }
+
       modal.classList.remove('hidden');
       modal.classList.add('flex');
     }
 
     function closeMobileMediaModal() {
       const modal = document.getElementById('mobile-media-modal');
+      const body = document.getElementById('mobile-media-body');
+      if (body) body.innerHTML = '';
       if (!modal) return;
       modal.classList.add('hidden');
       modal.classList.remove('flex');
@@ -668,21 +821,25 @@
         return `<div class="whitespace-pre-wrap break-words">${escapeHtml(rawText || 'رسالة مرفقة أو وسائط')}</div>`;
       }
 
-      const isImage = mediaType.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp)(\?.*)?$/i.test(finalUrl);
-      const fileName = m.file_name || decodeURIComponent(finalUrl.split('/').pop()?.split('?')[0] || (isImage ? 'صورة.jpg' : 'ملف'));
-      const caption = rawText.replace(finalUrl, '').trim();
+      const fileName = m.file_name || decodeURIComponent(finalUrl.split('/').pop()?.split('?')[0] || 'مرفق');
+      const kind = classifyAttachmentKind(finalUrl, mediaType, fileName);
 
+      if (kind === 'file' && finalUrl.startsWith('http')) {
+        inspectRemoteAttachmentKind(finalUrl);
+      }
+
+      const caption = rawText.replace(finalUrl, '').trim();
       const safeUrl = escapeHtml(finalUrl);
       const safeName = escapeHtml(fileName);
       const safeCaption = caption ? `<div class="whitespace-pre-wrap break-words">${escapeHtml(caption)}</div>` : '';
 
-      if (isImage) {
+      if (kind === 'image') {
         return `
           <div class="space-y-2">
             <img
               src="${safeUrl}"
               alt="${safeName}"
-              onclick="openMobileMediaModal('${safeUrl}', '${safeName}')"
+              onclick="openMobileMediaModal('${safeUrl}', '${safeName}', 'image')"
               class="max-h-60 w-auto max-w-full rounded-xl object-cover cursor-pointer border border-black/10"
               loading="lazy"
             />
@@ -695,24 +852,121 @@
         `;
       }
 
+      if (kind === 'pdf') {
+        return `
+          <div class="space-y-2">
+            <div class="flex items-center justify-between gap-3 p-2.5 rounded-xl border ${isAgent ? 'bg-white/10 border-white/20 text-white' : 'bg-slate-50 border-slate-200 text-slate-800'}">
+              <button
+                type="button"
+                onclick="openMobileMediaModal('${safeUrl}', '${safeName}', 'pdf')"
+                class="flex items-center gap-3 min-w-0 flex-1 text-right cursor-pointer"
+              >
+                <i class="fa-solid fa-file-pdf text-rose-500 text-lg shrink-0"></i>
+                <div class="min-w-0 flex-1">
+                  <div class="text-xs font-bold truncate">${safeName}</div>
+                  <div class="text-[10px] opacity-75">اضغط لمعاينة ملف PDF</div>
+                </div>
+              </button>
+              <a href="${safeUrl}" download="${safeName}" target="_blank" rel="noopener noreferrer" class="underline text-[11px] font-bold shrink-0">تحميل</a>
+            </div>
+            ${safeCaption}
+          </div>
+        `;
+      }
+
       return `
         <div class="space-y-2">
-          <a
-            href="${safeUrl}"
-            download="${safeName}"
-            target="_blank"
-            rel="noopener noreferrer"
-            class="flex items-center gap-3 p-2.5 rounded-xl border ${isAgent ? 'bg-white/10 border-white/20 text-white' : 'bg-slate-50 border-slate-200 text-slate-800'}"
-          >
-            <i class="fa-solid fa-file-arrow-down text-base shrink-0"></i>
-            <div class="min-w-0 flex-1">
-              <div class="text-xs font-bold truncate">${safeName}</div>
-              <div class="text-[10px] opacity-75">اضغط لفتح أو تحميل الملف</div>
-            </div>
-          </a>
+          <div class="flex items-center justify-between gap-3 p-2.5 rounded-xl border ${isAgent ? 'bg-white/10 border-white/20 text-white' : 'bg-slate-50 border-slate-200 text-slate-800'}">
+            <button
+              type="button"
+              onclick="openMobileMediaModal('${safeUrl}', '${safeName}', 'file')"
+              class="flex items-center gap-3 min-w-0 flex-1 text-right cursor-pointer"
+            >
+              <i class="fa-solid fa-file-lines text-base shrink-0"></i>
+              <div class="min-w-0 flex-1">
+                <div class="text-xs font-bold truncate">${safeName}</div>
+                <div class="text-[10px] opacity-75">مستند مرفق</div>
+              </div>
+            </button>
+            <a href="${safeUrl}" download="${safeName}" target="_blank" rel="noopener noreferrer" class="underline text-[11px] font-bold shrink-0">تحميل</a>
+          </div>
           ${safeCaption}
         </div>
       `;
+    }
+
+    function handleAttachmentSelect(event) {
+      const file = event.target?.files?.[0];
+      if (!file) return;
+      const isImage = file.type.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp)$/i.test(file.name);
+      pendingAttachment = {
+        file,
+        name: file.name,
+        type: file.type || (file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'application/octet-stream'),
+        previewUrl: isImage ? URL.createObjectURL(file) : ''
+      };
+      renderPendingAttachmentPreview();
+    }
+
+    function clearPendingAttachment() {
+      if (pendingAttachment?.previewUrl) {
+        URL.revokeObjectURL(pendingAttachment.previewUrl);
+      }
+      pendingAttachment = null;
+      const fileInput = document.getElementById('reply-file-input');
+      if (fileInput) fileInput.value = '';
+      renderPendingAttachmentPreview();
+    }
+
+    function renderPendingAttachmentPreview() {
+      const box = document.getElementById('pending-attachment-preview');
+      if (!box) return;
+      if (!pendingAttachment) {
+        box.classList.add('hidden');
+        box.innerHTML = '';
+        return;
+      }
+      box.classList.remove('hidden');
+      box.innerHTML = `
+        <div class="flex items-center justify-between gap-2 bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2 text-xs">
+          <div class="flex items-center gap-2 min-w-0">
+            ${pendingAttachment.previewUrl
+              ? `<img src="${pendingAttachment.previewUrl}" alt="معاينة" class="w-9 h-9 rounded-lg object-cover border border-emerald-200 shrink-0" />`
+              : `<i class="fa-solid fa-paperclip text-emerald-700 shrink-0"></i>`
+            }
+            <span class="font-bold text-slate-800 truncate">${escapeHtml(pendingAttachment.name)}</span>
+          </div>
+          <button type="button" onclick="clearPendingAttachment()" class="text-rose-600 hover:text-rose-800 font-bold text-xs px-2 py-1 cursor-pointer shrink-0">
+            <i class="fa-solid fa-xmark"></i>
+          </button>
+        </div>
+      `;
+    }
+
+    async function uploadAttachmentFile(att) {
+      const ext = (att.name.split('.').pop() || 'bin').replace(/[^a-z0-9]/gi, '').toLowerCase();
+      const filePath = `replies/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
+
+      const { error } = await dbClient.storage.from(STORAGE_BUCKET).upload(filePath, att.file, {
+        contentType: att.type,
+        upsert: false
+      });
+
+      if (!error) {
+        const { data } = dbClient.storage.from(STORAGE_BUCKET).getPublicUrl(filePath);
+        if (data?.publicUrl) {
+          return { url: data.publicUrl, base64: '' };
+        }
+      }
+
+      const base64 = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || '').split(',')[1] || '');
+        reader.onerror = reject;
+        reader.readAsDataURL(att.file);
+      });
+
+      return { url: '', base64 };
     }
 
     window.addEventListener('DOMContentLoaded', async () => {
@@ -966,6 +1220,7 @@
       activeConversationId = id;
       const conv = conversations.find(c => c.id === id);
       if (conv) { replyChannelId = conv.channel_id; }
+      clearPendingAttachment();
       isMobileChatView = true;
       renderConversations();
       renderChatArea();
@@ -1029,8 +1284,18 @@
 
         <div class="p-3 sm:p-4 bg-white border-t border-slate-200 shrink-0">
           <div id="suggested-replies-bar" class="mb-2.5 flex flex-wrap items-center gap-1.5"></div>
-          <form onsubmit="sendReply(event); return false;" class="flex gap-2">
-            <input type="text" id="reply-input" placeholder="اكتب ردك هنا..." class="flex-1 bg-slate-50 border border-slate-300 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:border-emerald-600" required />
+          <div id="pending-attachment-preview" class="mb-2.5 hidden"></div>
+          <form onsubmit="sendReply(event); return false;" class="flex items-center gap-2">
+            <input type="file" id="reply-file-input" accept="image/*,application/pdf,.doc,.docx,.xls,.xlsx,.csv,.txt" onchange="handleAttachmentSelect(event)" class="hidden" />
+            <button
+              type="button"
+              onclick="document.getElementById('reply-file-input')?.click()"
+              title="إرفاق صورة أو مستند"
+              class="bg-slate-100 hover:bg-slate-200 text-slate-700 px-3.5 py-2.5 rounded-xl text-sm cursor-pointer shrink-0 transition"
+            >
+              <i class="fa-solid fa-paperclip"></i>
+            </button>
+            <input type="text" id="reply-input" placeholder="اكتب ردك هنا..." class="flex-1 bg-slate-50 border border-slate-300 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:border-emerald-600" />
             <button type="submit" class="bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-5 sm:px-6 py-2.5 rounded-xl text-sm cursor-pointer shrink-0">إرسال</button>
           </form>
         </div>
@@ -1038,6 +1303,7 @@
       const container = document.getElementById('messages-container');
       if (container) container.scrollTop = container.scrollHeight;
       renderSuggestedReplies(conv);
+      renderPendingAttachmentPreview();
     }
 
     async function toggleStatus(convId, field) {
@@ -1053,13 +1319,38 @@
       }
     }
 
-    async function sendWhatsAppViaServer(phone, message, channelId) {
+    async function sendWhatsAppViaServer(phone, message, channelId, attachmentPayload = null) {
+      if (attachmentPayload) {
+        try {
+          const mediaRes = await fetch(`${WA_SERVER_URL}/send-whatsapp-media`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              phone: normalizePhone(phone),
+              message: message || '',
+              channelId,
+              mediaUrl: attachmentPayload.url || '',
+              base64: attachmentPayload.base64 || '',
+              fileName: attachmentPayload.fileName || '',
+              mimeType: attachmentPayload.mimeType || ''
+            })
+          });
+          if (mediaRes.ok) {
+            return await mediaRes.json();
+          }
+        } catch (_) {}
+      }
+
+      const combinedText = attachmentPayload?.url
+        ? (message ? `${message}\n${attachmentPayload.url}` : attachmentPayload.url)
+        : message;
+
       const res = await fetch(`${WA_SERVER_URL}/send-whatsapp`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           phone: normalizePhone(phone),
-          message,
+          message: combinedText,
           channelId
         })
       });
@@ -1069,17 +1360,38 @@
     async function sendReply(e) {
       e.preventDefault();
       const input = document.getElementById('reply-input');
-      const text = input.value.trim();
-      if (!text) return;
+      const text = (input?.value || '').trim();
+      const hasFile = Boolean(pendingAttachment);
+      if (!text && !hasFile) return;
 
       const conv = conversations.find(c => c.id === activeConversationId);
       if (!conv) return;
       const targetChId = replyChannelId || conv.channel_id;
       const ch = channels.find(c => c.id === targetChId);
 
+      let uploaded = null;
+      if (hasFile) {
+        try {
+          uploaded = await uploadAttachmentFile(pendingAttachment);
+        } catch (err) {
+          alert('تعذر رفع الملف المرفق');
+          return;
+        }
+      }
+
       if (ch && ch.type === 'phone' && conv.sender_contact) {
         try {
-          const waRes = await sendWhatsAppViaServer(conv.sender_contact, text, targetChId);
+          const waRes = await sendWhatsAppViaServer(
+            conv.sender_contact,
+            text,
+            targetChId,
+            uploaded ? {
+              url: uploaded.url,
+              base64: uploaded.base64,
+              fileName: pendingAttachment.name,
+              mimeType: pendingAttachment.type
+            } : null
+          );
           if (!waRes.success) {
             alert('تعذر إرسال الرسالة للواتساب: ' + (waRes.error || 'تأكد من الاتصال'));
             return;
@@ -1090,17 +1402,26 @@
         }
       }
 
-      const { error } = await dbClient.from('messages').insert([{
+      const msgText = text || (uploaded?.url ? `${pendingAttachment.name}\n${uploaded.url}` : pendingAttachment.name);
+      const msgPayload = {
         conversation_id: conv.id,
         from_type: 'agent',
         user_id: currentUser?.id || null,
-        text,
+        text: msgText,
         via_channel: targetChId
-      }]);
+      };
+      if (uploaded?.url) {
+        msgPayload.media_url = uploaded.url;
+        msgPayload.media_type = pendingAttachment.type;
+        msgPayload.file_name = pendingAttachment.name;
+      }
+
+      const { error } = await dbClient.from('messages').insert([msgPayload]);
 
       if (!error) {
         await dbClient.from('conversations').update({ updated_at: new Date().toISOString() }).eq('id', conv.id);
-        input.value = '';
+        if (input) input.value = '';
+        clearPendingAttachment();
         await fetchConversations();
       }
     }
