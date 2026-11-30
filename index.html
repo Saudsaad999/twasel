@@ -70,17 +70,22 @@
       </div>
 
       <div class="flex items-center gap-1.5 sm:gap-3 shrink-0">
-        <a href="https://twasel.onrender.com/qr?channelId=p1&name=واتساب%20الأساسي" target="_blank" rel="noopener noreferrer" title="ربط الواتساب عبر QR" class="bg-slate-800 hover:bg-slate-700 text-emerald-400 px-2.5 sm:px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5">
+        <a id="admin-qr-btn" href="https://twasel.onrender.com/qr" target="_blank" rel="noopener noreferrer" title="ربط أجهزة الواتساب عبر QR" class="bg-slate-800 hover:bg-slate-700 text-emerald-400 px-2.5 sm:px-3.5 py-2 rounded-xl text-xs font-bold transition hidden items-center gap-1.5">
           <i class="fa-solid fa-qrcode"></i>
-          <span class="hidden md:inline">ربط QR</span>
+          <span class="hidden md:inline">ربط جهاز</span>
         </a>
+
+        <button type="button" id="admin-channels-btn" onclick="openChannelsModal()" title="إدارة القنوات" class="bg-slate-800 hover:bg-slate-700 text-amber-400 px-2.5 sm:px-3.5 py-2 rounded-xl text-xs font-bold transition hidden items-center gap-2 cursor-pointer">
+          <i class="fa-solid fa-tower-broadcast"></i>
+          <span class="hidden md:inline">إدارة القنوات</span>
+        </button>
 
         <button type="button" onclick="openAnalyticsModal()" title="تحليلات الموظفين" class="bg-slate-800 hover:bg-slate-700 text-emerald-400 px-2.5 sm:px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-2 cursor-pointer">
           <i class="fa-solid fa-chart-pie"></i>
           <span class="hidden md:inline">تحليلات الموظفين</span>
         </button>
 
-        <button type="button" id="admin-users-btn" onclick="openUsersModal()" title="إدارة المستخدمين" class="bg-slate-800 hover:bg-slate-700 text-sky-400 px-2.5 sm:px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-2 hidden cursor-pointer">
+        <button type="button" id="admin-users-btn" onclick="openUsersModal()" title="إدارة المستخدمين" class="bg-slate-800 hover:bg-slate-700 text-sky-400 px-2.5 sm:px-3.5 py-2 rounded-xl text-xs font-bold transition hidden items-center gap-2 cursor-pointer">
           <i class="fa-solid fa-users-gear"></i>
           <span class="hidden md:inline">إدارة المستخدمين</span>
         </button>
@@ -198,6 +203,77 @@
           <button type="submit" class="bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold px-6 py-2.5 rounded-xl cursor-pointer shadow">إرسال وبدء المحادثة</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- نافذة إدارة القنوات (للأدمن فقط) -->
+  <div id="channels-modal" class="fixed inset-0 bg-slate-950/80 z-50 flex items-center justify-center p-4 hidden">
+    <div class="bg-white rounded-2xl shadow-2xl w-full max-w-3xl p-5 sm:p-6 space-y-5 relative max-h-[92dvh] flex flex-col">
+      <div class="flex items-center justify-between border-b pb-3">
+        <h3 class="text-sm sm:text-base font-extrabold text-slate-900">
+          <i class="fa-solid fa-tower-broadcast text-amber-500 ml-2"></i>إدارة القنوات (أرقام الجوال والبريد الإلكتروني)
+        </h3>
+        <button type="button" onclick="closeChannelsModal()" class="text-slate-400 hover:text-slate-700 text-sm font-bold cursor-pointer">
+          <i class="fa-solid fa-xmark text-lg"></i>
+        </button>
+      </div>
+
+      <div class="flex-1 overflow-y-auto space-y-4 pr-1">
+        <form id="channel-form" onsubmit="saveChannel(event)" class="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-3">
+          <input type="hidden" id="editing-channel-id" />
+          <div class="flex justify-between items-center">
+            <h4 id="channel-form-title" class="text-xs font-bold text-slate-800">إضافة قناة جديدة (رقم 3 أو 4 أو إيميل)</h4>
+            <button type="button" onclick="resetChannelForm()" class="text-[11px] text-emerald-600 font-bold hover:underline">إفراغ الحقول</button>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label class="block text-[11px] font-bold text-slate-600 mb-1">معرّف القناة (ID)</label>
+              <input type="text" id="ch-id" placeholder="مثال: p3 أو p4 أو e2" class="w-full bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-xs font-mono focus:outline-none focus:border-emerald-600" required />
+            </div>
+            <div>
+              <label class="block text-[11px] font-bold text-slate-600 mb-1">نوع القناة</label>
+              <select id="ch-type" onchange="updateChannelInputPlaceholder()" class="w-full bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-xs focus:outline-none focus:border-emerald-600">
+                <option value="phone">رقم جوال / واتساب (phone)</option>
+                <option value="email">بريد إلكتروني (email)</option>
+              </select>
+            </div>
+            <div>
+              <label class="block text-[11px] font-bold text-slate-600 mb-1">اسم القناة</label>
+              <input type="text" id="ch-name" placeholder="مثال: واتساب 3 أو بريد الدعم" class="w-full bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-xs focus:outline-none focus:border-emerald-600" required />
+            </div>
+          </div>
+
+          <div>
+            <label id="ch-value-label" class="block text-[11px] font-bold text-slate-600 mb-1">رقم الجوال (بالصيغة الدولية مثل 9665xxxxxxxx)</label>
+            <input type="text" id="ch-value" placeholder="966500000000" class="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs font-mono focus:outline-none focus:border-emerald-600" dir="ltr" required />
+          </div>
+
+          <div class="flex justify-end gap-2 pt-2">
+            <button type="submit" class="bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold px-6 py-2.5 rounded-lg cursor-pointer shadow">
+              حفظ القناة
+            </button>
+          </div>
+        </form>
+
+        <div>
+          <h4 class="text-xs font-bold text-slate-700 mb-2">القنوات الحالية في النظام</h4>
+          <div class="border border-slate-200 rounded-xl overflow-x-auto">
+            <table class="w-full text-right text-xs min-w-[460px]">
+              <thead class="bg-slate-100 text-slate-600 border-b border-slate-200">
+                <tr>
+                  <th class="p-2.5">المعرّف</th>
+                  <th class="p-2.5">الاسم</th>
+                  <th class="p-2.5">النوع</th>
+                  <th class="p-2.5">الرقم / البريد</th>
+                  <th class="p-2.5 text-center">الإجراءات</th>
+                </tr>
+              </thead>
+              <tbody id="channels-table-body" class="divide-y divide-slate-100"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -333,6 +409,28 @@
     let liveWaStatus = { connected: false, phone: '', sessions: [] };
     let isMobileChatView = false;
     let failCountWa = 0;
+
+    function syncAdminVisibility() {
+      const isAdmin = Boolean(currentUser && currentUser.is_admin);
+
+      const usersBtn = document.getElementById('admin-users-btn');
+      if (usersBtn) {
+        usersBtn.classList.toggle('hidden', !isAdmin);
+        usersBtn.classList.toggle('flex', isAdmin);
+      }
+
+      const channelsBtn = document.getElementById('admin-channels-btn');
+      if (channelsBtn) {
+        channelsBtn.classList.toggle('hidden', !isAdmin);
+        channelsBtn.classList.toggle('flex', isAdmin);
+      }
+
+      const qrBtn = document.getElementById('admin-qr-btn');
+      if (qrBtn) {
+        qrBtn.classList.toggle('hidden', !isAdmin);
+        qrBtn.classList.toggle('flex', isAdmin);
+      }
+    }
 
     function isMobileScreen() {
       return window.innerWidth < 1024;
@@ -510,10 +608,7 @@
         document.getElementById('login-screen').classList.add('hidden');
         document.getElementById('app-container').classList.remove('hidden');
 
-        if (currentUser.is_admin) {
-          document.getElementById('admin-users-btn').classList.remove('hidden');
-        }
-
+        syncAdminVisibility();
         syncMobileView();
         await loadAppData();
         await checkLiveWhatsAppNumber();
@@ -553,10 +648,7 @@
         document.getElementById('login-screen').classList.add('hidden');
         document.getElementById('app-container').classList.remove('hidden');
 
-        if (currentUser.is_admin) {
-          document.getElementById('admin-users-btn').classList.remove('hidden');
-        }
-
+        syncAdminVisibility();
         syncMobileView();
         await loadAppData();
         await checkLiveWhatsAppNumber();
@@ -681,20 +773,20 @@
             : `<span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-700 text-slate-400 shrink-0">غير مرتبط</span>`;
 
           phonesList.innerHTML += `
-            <button type="button" onclick="filterByChannel('${ch.id}'); toggleMobileChannelsDrawer(false);" class="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-right text-xs transition cursor-pointer ${selectedChannel === ch.id ? 'bg-emerald-600 text-white font-bold' : 'text-slate-300 hover:bg-slate-800'}">
+            <button type="button" onclick="filterByChannel('${escapeHtml(ch.id)}'); toggleMobileChannelsDrawer(false);" class="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-right text-xs transition cursor-pointer ${selectedChannel === ch.id ? 'bg-emerald-600 text-white font-bold' : 'text-slate-300 hover:bg-slate-800'}">
               <div class="truncate">
-                <div class="text-white truncate">${ch.name}</div>
-                <div class="text-[11px] text-slate-400 font-mono" dir="ltr">${ch.value}</div>
+                <div class="text-white truncate">${escapeHtml(ch.name)}</div>
+                <div class="text-[11px] text-slate-400 font-mono" dir="ltr">${escapeHtml(ch.value)}</div>
               </div>
               ${badge}
             </button>
           `;
         } else {
           emailsList.innerHTML += `
-            <button type="button" onclick="filterByChannel('${ch.id}'); toggleMobileChannelsDrawer(false);" class="w-full flex items-center justify-between px-3 py-2 rounded-lg text-right text-xs transition cursor-pointer ${selectedChannel === ch.id ? 'bg-emerald-600 text-white font-bold' : 'text-slate-300 hover:bg-slate-800'}">
+            <button type="button" onclick="filterByChannel('${escapeHtml(ch.id)}'); toggleMobileChannelsDrawer(false);" class="w-full flex items-center justify-between px-3 py-2 rounded-lg text-right text-xs transition cursor-pointer ${selectedChannel === ch.id ? 'bg-emerald-600 text-white font-bold' : 'text-slate-300 hover:bg-slate-800'}">
               <div class="truncate">
-                <div class="text-white truncate">${ch.name}</div>
-                <div class="text-[11px] text-slate-400 font-mono" dir="ltr">${ch.value}</div>
+                <div class="text-white truncate">${escapeHtml(ch.name)}</div>
+                <div class="text-[11px] text-slate-400 font-mono" dir="ltr">${escapeHtml(ch.value)}</div>
               </div>
             </button>
           `;
@@ -898,7 +990,7 @@
     function openNewMessageModal() {
       const select = document.getElementById('new-channel-select');
       const allowed = getAllowedChannels();
-      select.innerHTML = allowed.map(ch => `<option value="${ch.id}">${ch.name} (${ch.value})</option>`).join('');
+      select.innerHTML = allowed.map(ch => `<option value="${escapeHtml(ch.id)}">${escapeHtml(ch.name)} (${escapeHtml(ch.value)})</option>`).join('');
       if (selectedChannel && selectedChannel !== 'all' && allowed.some(c => c.id === selectedChannel)) {
         select.value = selectedChannel;
       }
@@ -971,6 +1063,153 @@
       await fetchConversations();
     }
 
+    function updateChannelInputPlaceholder() {
+      const type = document.getElementById('ch-type')?.value;
+      const label = document.getElementById('ch-value-label');
+      const input = document.getElementById('ch-value');
+      if (!label || !input) return;
+
+      if (type === 'email') {
+        label.textContent = 'البريد الإلكتروني';
+        input.placeholder = 'support@domain.sa';
+      } else {
+        label.textContent = 'رقم الجوال (بالصيغة الدولية مثل 9665xxxxxxxx)';
+        input.placeholder = '966500000000';
+      }
+    }
+
+    function openChannelsModal() {
+      if (!currentUser?.is_admin) return;
+      resetChannelForm();
+      renderChannelsTable();
+      document.getElementById('channels-modal').classList.remove('hidden');
+    }
+
+    function closeChannelsModal() {
+      document.getElementById('channels-modal').classList.add('hidden');
+    }
+
+    function resetChannelForm() {
+      const idInput = document.getElementById('ch-id');
+      document.getElementById('editing-channel-id').value = '';
+      document.getElementById('channel-form-title').textContent = 'إضافة قناة جديدة (رقم 3 أو 4 أو إيميل)';
+      if (idInput) {
+        idInput.value = '';
+        idInput.disabled = false;
+      }
+      document.getElementById('ch-type').value = 'phone';
+      document.getElementById('ch-name').value = '';
+      document.getElementById('ch-value').value = '';
+      updateChannelInputPlaceholder();
+    }
+
+    function editChannel(id) {
+      if (!currentUser?.is_admin) return;
+      const ch = channels.find(c => String(c.id) === String(id));
+      if (!ch) return;
+
+      document.getElementById('editing-channel-id').value = ch.id;
+      document.getElementById('channel-form-title').textContent = 'تعديل قناة';
+      const idInput = document.getElementById('ch-id');
+      if (idInput) {
+        idInput.value = ch.id;
+        idInput.disabled = true;
+      }
+      document.getElementById('ch-type').value = ch.type || 'phone';
+      document.getElementById('ch-name').value = ch.name || '';
+      document.getElementById('ch-value').value = ch.value || '';
+      updateChannelInputPlaceholder();
+    }
+
+    async function saveChannel(e) {
+      e.preventDefault();
+      if (!currentUser?.is_admin) return;
+
+      const editId = document.getElementById('editing-channel-id').value.trim();
+      const rawId = (editId || document.getElementById('ch-id').value).trim();
+      const type = document.getElementById('ch-type').value;
+      const name = document.getElementById('ch-name').value.trim();
+      let value = document.getElementById('ch-value').value.trim();
+
+      if (!rawId || !name || !value) return;
+
+      if (type === 'phone') {
+        let digits = normalizePhone(value);
+        if (digits.startsWith('05') && digits.length === 10) {
+          digits = '966' + digits.slice(1);
+        }
+        value = digits || value;
+      } else {
+        value = value.toLowerCase();
+      }
+
+      const payload = { id: rawId, type, name, value };
+
+      let res;
+      if (editId) {
+        res = await dbClient.from('channels').update({ type, name, value }).eq('id', editId).select();
+      } else {
+        res = await dbClient.from('channels').insert([payload]).select();
+      }
+
+      if (res.error) {
+        alert('تعذر حفظ القناة: ' + res.error.message);
+        return;
+      }
+
+      if (type === 'phone') {
+        fetch(`${WA_SERVER_URL}/sync-channels`, { method: 'POST' }).catch(() => {});
+      }
+
+      const { data: chData } = await dbClient.from('channels').select('*');
+      if (chData) channels = chData;
+
+      resetChannelForm();
+      renderChannelsTable();
+      renderSidebar();
+      renderConversations();
+    }
+
+    async function deleteChannel(id) {
+      if (!currentUser?.is_admin) return;
+      if (!confirm('هل أنت متأكد من حذف هذه القناة؟')) return;
+
+      const { error } = await dbClient.from('channels').delete().eq('id', id);
+      if (error) {
+        alert('تعذر حذف القناة: ' + error.message);
+        return;
+      }
+
+      channels = channels.filter(c => String(c.id) !== String(id));
+      if (selectedChannel === id) selectedChannel = 'all';
+      renderChannelsTable();
+      renderSidebar();
+      renderConversations();
+    }
+
+    function renderChannelsTable() {
+      const tbody = document.getElementById('channels-table-body');
+      if (!tbody) return;
+
+      if (!channels || channels.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="5" class="p-4 text-center text-slate-400">لا توجد قنوات مسجلة</td></tr>`;
+        return;
+      }
+
+      tbody.innerHTML = channels.map(ch => `
+        <tr>
+          <td class="p-2.5 font-mono text-slate-600">${escapeHtml(ch.id)}</td>
+          <td class="p-2.5 font-bold">${escapeHtml(ch.name)}</td>
+          <td class="p-2.5">${ch.type === 'email' ? 'بريد إلكتروني' : 'رقم جوال'}</td>
+          <td class="p-2.5 font-mono text-slate-600" dir="ltr">${escapeHtml(ch.value)}</td>
+          <td class="p-2.5 text-center space-x-2 space-x-reverse">
+            <button type="button" onclick="editChannel('${escapeHtml(ch.id)}')" class="text-sky-600 hover:underline font-bold cursor-pointer">تعديل</button>
+            <button type="button" onclick="deleteChannel('${escapeHtml(ch.id)}')" class="text-rose-600 hover:underline font-bold cursor-pointer">حذف</button>
+          </td>
+        </tr>
+      `).join('');
+    }
+
     function openAnalyticsModal() {
       document.getElementById('stat-total-conv').textContent = conversations.length;
       document.getElementById('stat-urgent-conv').textContent = conversations.filter(c => c.urgent).length;
@@ -997,6 +1236,7 @@
     }
 
     function openUsersModal() {
+      if (!currentUser?.is_admin) return;
       renderChannelsCheckboxes([]);
       renderUsersTable();
       document.getElementById('users-modal').classList.remove('hidden');
@@ -1010,7 +1250,7 @@
       const box = document.getElementById('channels-checkboxes');
       box.innerHTML = channels.map(ch => `
         <label class="flex items-center gap-2 text-xs cursor-pointer">
-          <input type="checkbox" value="${ch.id}" class="ch-perm-cb rounded border-slate-300" ${selectedIds.includes(ch.id) ? 'checked' : ''} />
+          <input type="checkbox" value="${escapeHtml(ch.id)}" class="ch-perm-cb rounded border-slate-300" ${selectedIds.includes(ch.id) ? 'checked' : ''} />
           <span>${escapeHtml(ch.name)}</span>
         </label>
       `).join('');
@@ -1042,6 +1282,7 @@
 
     async function saveUser(e) {
       e.preventDefault();
+      if (!currentUser?.is_admin) return;
       const editId = document.getElementById('editing-user-id').value;
       const allowedCh = Array.from(document.querySelectorAll('.ch-perm-cb:checked')).map(cb => cb.value);
 
@@ -1067,6 +1308,7 @@
     }
 
     async function deleteUser(id) {
+      if (!currentUser?.is_admin) return;
       if (!confirm('هل أنت متأكد من حذف هذا المستخدم؟')) return;
       await dbClient.from('agents').delete().eq('id', id);
       allAgents = allAgents.filter(a => String(a.id) !== String(id));
@@ -1081,8 +1323,8 @@
           <td class="p-2.5 font-mono text-slate-500">${escapeHtml(ag.username)}</td>
           <td class="p-2.5">${ag.is_admin ? 'مدير نظام' : escapeHtml(ag.role)}</td>
           <td class="p-2.5 text-center space-x-2 space-x-reverse">
-            <button type="button" onclick="editUser('${ag.id}')" class="text-sky-600 hover:underline font-bold">تعديل</button>
-            <button type="button" onclick="deleteUser('${ag.id}')" class="text-rose-600 hover:underline font-bold">حذف</button>
+            <button type="button" onclick="editUser('${escapeHtml(ag.id)}')" class="text-sky-600 hover:underline font-bold">تعديل</button>
+            <button type="button" onclick="deleteUser('${escapeHtml(ag.id)}')" class="text-rose-600 hover:underline font-bold">حذف</button>
           </td>
         </tr>
       `).join('');
