@@ -22,7 +22,6 @@ const STORAGE_BUCKET = process.env.STORAGE_BUCKET || 'chat-attachments';
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
 
 const sessionsMap = new Map(); // channelId -> { sock, status, qr, phone, name, channelData }
-let latestQrGlobal = null;
 
 function normalizePhone(val) {
   return String(val || '').replace(/\D/g, '');
@@ -41,7 +40,7 @@ function phoneToJid(phone) {
 }
 
 // ==========================================
-// 1. حفظ واستعادة الجلسة من Supabase (بدون قرص محلي)
+// 1. حفظ واستعادة الجلسة من Supabase
 // ==========================================
 async function loadAuthStateFromSupabase(channelId) {
   try {
@@ -102,9 +101,18 @@ async function clearSessionFromSupabase(channelId) {
 }
 
 // ==========================================
-// 2. تسجيل الرسائل الواردة في Supabase
+// 2. تسجيل الرسائل الواردة والمرفقات في Supabase
 // ==========================================
-async function logIncomingMessageToSupabase({ channelId, senderPhone, senderName, text, mediaUrl = '', mediaType = '', fileName = '', waMsgId = '' }) {
+async function logIncomingMessageToSupabase({
+  channelId,
+  senderPhone,
+  senderName,
+  text,
+  mediaUrl = '',
+  mediaType = '',
+  fileName = '',
+  waMsgId = ''
+}) {
   try {
     const cleanPhone = normalizePhone(senderPhone);
     if (!cleanPhone) return;
@@ -189,7 +197,7 @@ async function logIncomingMessageToSupabase({ channelId, senderPhone, senderName
 }
 
 // ==========================================
-// 3. تهيئة وتشغيل جلسة واتساب لقناة
+// 3. تهيئة وتشغيل جلسة واتساب لكل قناة
 // ==========================================
 async function startChannelSession(channel, forceFresh = false) {
   const channelId = String(channel.id);
@@ -268,17 +276,15 @@ async function startChannelSession(channel, forceFresh = false) {
     if (qr) {
       stateEntry.qr = qr;
       stateEntry.status = 'qr';
-      latestQrGlobal = qr;
     }
 
     if (connection === 'open') {
       stateEntry.status = 'connected';
       stateEntry.qr = null;
-      latestQrGlobal = null;
       const connectedPhone = jidToPhone(sock.user?.id || '');
       if (connectedPhone) stateEntry.phone = connectedPhone;
       await persistNow();
-      console.log(`[${channelId}] متصل بنجاح (${stateEntry.phone})`);
+      console.log(`[${channelId} - ${stateEntry.name}] متصل بنجاح (${stateEntry.phone})`);
     }
 
     if (connection === 'close') {
@@ -367,19 +373,21 @@ async function syncAllPhoneChannels() {
   const { data: chList, error } = await supabase
     .from('channels')
     .select('*')
-    .eq('type', 'phone');
+    .eq('type', 'phone')
+    .order('id', { ascending: true });
 
   if (error || !Array.isArray(chList)) return;
 
   for (const ch of chList) {
     if (!sessionsMap.has(String(ch.id))) {
       await startChannelSession(ch, false);
+      await new Promise((r) => setTimeout(r, 800));
     }
   }
 }
 
 // ==========================================
-// 4. نقاط الاتصال (Endpoints) للواجهة
+// 4. نقاط الاتصال (Endpoints)
 // ==========================================
 app.get('/status', (req, res) => {
   const sessions = Array.from(sessionsMap.entries()).map(([channelId, s]) => ({
@@ -387,6 +395,7 @@ app.get('/status', (req, res) => {
     name: s.name,
     phone: s.phone,
     status: s.status,
+    hasQr: Boolean(s.qr),
     connected: s.status === 'connected'
   }));
 
@@ -399,34 +408,73 @@ app.get('/status', (req, res) => {
   });
 });
 
-app.get('/qr', (req, res) => {
-  const channelId = req.query.channelId;
-  let qrText = latestQrGlobal;
+app.get('/qr', async (req, res) => {
+  const requestedId = req.query.channelId ? String(req.query.channelId) : '';
 
-  if (channelId && sessionsMap.has(String(channelId))) {
-    qrText = sessionsMap.get(String(channelId)).qr || qrText;
+  if (requestedId && !sessionsMap.has(requestedId)) {
+    const { data: ch } = await supabase
+      .from('channels')
+      .select('*')
+      .eq('id', requestedId)
+      .maybeSingle();
+    if (ch) {
+      await startChannelSession(ch, false);
+    }
   }
 
-  if (!qrText) {
-    return res.send(`
-      <html dir="rtl" lang="ar">
-        <body style="font-family:sans-serif;text-align:center;padding:40px">
-          <h2>لا يوجد رمز QR مطلوب حالياً</h2>
-          <p>الجلسات متصلة أو جاري تجهيزها تلقائياً من قاعدة البيانات.</p>
-          <a href="/status">عرض حالة الجلسات</a>
-        </body>
-      </html>
-    `);
-  }
+  const allSessions = Array.from(sessionsMap.entries()).map(([id, s]) => ({
+    id,
+    name: s.name,
+    phone: s.phone,
+    status: s.status,
+    qr: s.qr
+  }));
 
-  const qrImageUrl = `https://api.qrserver.com/v1/create-qr-code/?size=280x280&data=${encodeURIComponent(qrText)}`;
+  let target = requestedId
+    ? allSessions.find(s => s.id === requestedId)
+    : allSessions.find(s => s.status === 'qr') || allSessions.find(s => s.status !== 'connected') || allSessions[0];
+
+  const buttonsHtml = allSessions.map(s => {
+    const isSelected = target && target.id === s.id;
+    const badgeColor = s.status === 'connected' ? '#16a34a' : (s.status === 'qr' ? '#d97706' : '#64748b');
+    const badgeText = s.status === 'connected' ? 'متصل' : (s.status === 'qr' ? 'جاهز QR' : s.status);
+    return `
+      <a href="/qr?channelId=${encodeURIComponent(s.id)}"
+         style="display:inline-flex;align-items:center;gap:8px;padding:8px 14px;margin:4px;border-radius:10px;text-decoration:none;font-weight:bold;border:2px solid ${isSelected ? '#0f172a' : '#e2e8f0'};background:${isSelected ? '#f1f5f9' : '#fff'};color:#0f172a;">
+        <span>${s.id} - ${s.name}</span>
+        <span style="background:${badgeColor};color:#fff;padding:2px 8px;border-radius:999px;font-size:12px;">${badgeText}</span>
+      </a>
+    `;
+  }).join('');
+
+  const qrBlock = !target
+    ? `<p>لا توجد قنوات هاتف مسجلة حالياً.</p>`
+    : target.status === 'connected'
+      ? `<div style="padding:20px;background:#f0fdf4;border:1px solid #86efac;border-radius:12px;display:inline-block;">
+           <h3 style="color:#15803d;margin:0 0 6px;">القناة (${target.id} - ${target.name}) متصلة بنجاح</h3>
+           <p style="margin:0;color:#166534;">الرقم: ${target.phone || 'غير محدد'}</p>
+         </div>`
+      : target.qr
+        ? `<div>
+             <h3>امسح الرمز لقناة: ${target.id} — ${target.name} (${target.phone})</h3>
+             <img src="https://api.qrserver.com/v1/create-qr-code/?size=280x280&data=${encodeURIComponent(target.qr)}" alt="WhatsApp QR" />
+           </div>`
+        : `<p>جاري تجهيز رمز QR لقناة <b>${target.id} — ${target.name}</b>... انتظر ثوانٍ وسيتم التحديث تلقائياً.</p>`;
+
   res.send(`
     <html dir="rtl" lang="ar">
-      <head><meta http-equiv="refresh" content="8" /></head>
-      <body style="font-family:sans-serif;text-align:center;padding:40px">
-        <h2>امسح رمز QR لربط الواتساب</h2>
-        <img src="${qrImageUrl}" alt="WhatsApp QR" />
-        <p>يتم تحديث الصفحة تلقائياً كل 8 ثوانٍ</p>
+      <head>
+        <meta charset="utf-8" />
+        <meta http-equiv="refresh" content="7" />
+        <title>ربط قنوات الواتساب - تواصلنا</title>
+      </head>
+      <body style="font-family:sans-serif;text-align:center;padding:30px;background:#f8fafc;">
+        <h2 style="margin-bottom:10px;">إدارة وربط قنوات الواتساب</h2>
+        <div style="max-width:900px;margin:0 auto 24px;">${buttonsHtml}</div>
+        <div style="background:#fff;max-width:520px;margin:0 auto;padding:24px;border-radius:16px;box-shadow:0 4px 16px rgba(0,0,0,.06);">
+          ${qrBlock}
+        </div>
+        <p style="color:#64748b;font-size:13px;margin-top:16px;">يتم تحديث الصفحة تلقائياً كل 7 ثوانٍ • <a href="/status">عرض JSON الحالة</a></p>
       </body>
     </html>
   `);
@@ -435,6 +483,25 @@ app.get('/qr', (req, res) => {
 app.post('/sync-channels', async (req, res) => {
   await syncAllPhoneChannels();
   res.json({ success: true });
+});
+
+app.post('/restart-channel', async (req, res) => {
+  const { channelId, fresh } = req.body || {};
+  if (!channelId) {
+    return res.status(400).json({ success: false, error: 'channelId مطلوب' });
+  }
+  const { data: ch } = await supabase
+    .from('channels')
+    .select('*')
+    .eq('id', String(channelId))
+    .maybeSingle();
+
+  if (!ch) {
+    return res.status(404).json({ success: false, error: 'القناة غير موجودة في جدول channels' });
+  }
+
+  await startChannelSession(ch, Boolean(fresh));
+  res.json({ success: true, channelId: ch.id });
 });
 
 function resolveTargetSession(channelId) {
