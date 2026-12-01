@@ -9,6 +9,7 @@ import makeWASocket, {
   downloadMediaMessage
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
+import QRCode from 'qrcode';
 
 const app = express();
 app.use(cors());
@@ -21,7 +22,8 @@ const STORAGE_BUCKET = process.env.STORAGE_BUCKET || 'chat-attachments';
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
 
-const sessionsMap = new Map(); // channelId -> { sock, status, qr, phone, name, channelData }
+// channelId -> { sock, status, qr, qrImage, phone, name, hasSavedSession, channelData, isStarting }
+const sessionsMap = new Map();
 
 function normalizePhone(val) {
   return String(val || '').replace(/\D/g, '');
@@ -35,6 +37,8 @@ function phoneToJid(phone) {
   let clean = normalizePhone(phone);
   if (clean.startsWith('05') && clean.length === 10) {
     clean = '966' + clean.slice(1);
+  } else if (clean.startsWith('5') && clean.length === 9) {
+    clean = '966' + clean;
   }
   return `${clean}@s.whatsapp.net`;
 }
@@ -54,6 +58,7 @@ async function loadAuthStateFromSupabase(channelId) {
       const parsed = JSON.parse(JSON.stringify(data.session_data), BufferJSON.reviver);
       if (parsed?.creds) {
         return {
+          hasSaved: true,
           creds: parsed.creds,
           keysStore: parsed.keys || {}
         };
@@ -64,6 +69,7 @@ async function loadAuthStateFromSupabase(channelId) {
   }
 
   return {
+    hasSaved: false,
     creds: initAuthCreds(),
     keysStore: {}
   };
@@ -197,191 +203,247 @@ async function logIncomingMessageToSupabase({
 }
 
 // ==========================================
-// 3. تهيئة وتشغيل جلسة واتساب لكل قناة
+// 3. تهيئة وتشغيل جلسة واتساب لقناة محددة
 // ==========================================
 async function startChannelSession(channel, forceFresh = false) {
   const channelId = String(channel.id);
+
+  let stateEntry = sessionsMap.get(channelId);
+  if (stateEntry?.isStarting) return stateEntry;
 
   if (forceFresh) {
     await clearSessionFromSupabase(channelId);
   }
 
-  const existing = sessionsMap.get(channelId);
-  if (existing?.sock) {
-    try { existing.sock.end(undefined); } catch (_) {}
+  if (stateEntry?.sock) {
+    try {
+      stateEntry.sock.ev.removeAllListeners();
+      stateEntry.sock.end(undefined);
+    } catch (_) {}
   }
 
-  const stateEntry = {
+  const loaded = forceFresh
+    ? { hasSaved: false, creds: initAuthCreds(), keysStore: {} }
+    : await loadAuthStateFromSupabase(channelId);
+
+  stateEntry = {
     sock: null,
-    status: 'connecting',
+    status: loaded.hasSaved ? 'restoring' : 'unlinked',
     qr: null,
+    qrImage: null,
     phone: normalizePhone(channel.value),
     name: channel.name || channelId,
-    channelData: channel
+    hasSavedSession: loaded.hasSaved,
+    channelData: channel,
+    isStarting: true
   };
   sessionsMap.set(channelId, stateEntry);
 
-  const { version } = await fetchLatestBaileysVersion();
-  const { creds, keysStore } = forceFresh
-    ? { creds: initAuthCreds(), keysStore: {} }
-    : await loadAuthStateFromSupabase(channelId);
+  try {
+    const { version } = await fetchLatestBaileysVersion();
+    const { creds, keysStore } = loaded;
+    const persistNow = () => saveAuthStateToSupabase(channelId, creds, keysStore);
 
-  const persistNow = () => saveAuthStateToSupabase(channelId, creds, keysStore);
-
-  const sock = makeWASocket({
-    version,
-    logger: pino({ level: 'silent' }),
-    printQRInTerminal: false,
-    browser: ['Tawasulna Cloud', 'Chrome', '1.0.0'],
-    auth: {
-      creds,
-      keys: {
-        get: async (type, ids) => {
-          const bucket = keysStore[type] || {};
-          const result = {};
-          for (const id of ids) {
-            if (bucket[id]) {
-              result[id] = bucket[id];
-            }
-          }
-          return result;
-        },
-        set: async (data) => {
-          for (const category of Object.keys(data)) {
-            keysStore[category] = keysStore[category] || {};
-            for (const id of Object.keys(data[category])) {
-              const value = data[category][id];
-              if (value) {
-                keysStore[category][id] = value;
-              } else {
-                delete keysStore[category][id];
+    const sock = makeWASocket({
+      version,
+      logger: pino({ level: 'silent' }),
+      printQRInTerminal: false,
+      browser: ['Tawasulna Cloud', 'Chrome', '1.0.0'],
+      auth: {
+        creds,
+        keys: {
+          get: async (type, ids) => {
+            const bucket = keysStore[type] || {};
+            const result = {};
+            for (const id of ids) {
+              if (bucket[id]) {
+                result[id] = bucket[id];
               }
             }
+            return result;
+          },
+          set: async (data) => {
+            for (const category of Object.keys(data)) {
+              keysStore[category] = keysStore[category] || {};
+              for (const id of Object.keys(data[category])) {
+                const value = data[category][id];
+                if (value) {
+                  keysStore[category][id] = value;
+                } else {
+                  delete keysStore[category][id];
+                }
+              }
+            }
+            await persistNow();
           }
-          await persistNow();
         }
       }
-    }
-  });
+    });
 
-  stateEntry.sock = sock;
+    stateEntry.sock = sock;
+    stateEntry.isStarting = false;
 
-  sock.ev.on('creds.update', async () => {
-    await persistNow();
-  });
-
-  sock.ev.on('connection.update', async (update) => {
-    const { connection, lastDisconnect, qr } = update;
-
-    if (qr) {
-      stateEntry.qr = qr;
-      stateEntry.status = 'qr';
-    }
-
-    if (connection === 'open') {
-      stateEntry.status = 'connected';
-      stateEntry.qr = null;
-      const connectedPhone = jidToPhone(sock.user?.id || '');
-      if (connectedPhone) stateEntry.phone = connectedPhone;
+    sock.ev.on('creds.update', async () => {
       await persistNow();
-      console.log(`[${channelId} - ${stateEntry.name}] متصل بنجاح (${stateEntry.phone})`);
-    }
+    });
 
-    if (connection === 'close') {
-      stateEntry.status = 'disconnected';
-      const statusCode = lastDisconnect?.error?.output?.statusCode;
-      const loggedOut = statusCode === DisconnectReason.loggedOut;
+    sock.ev.on('connection.update', async (update) => {
+      const { connection, lastDisconnect, qr } = update;
 
-      if (loggedOut) {
-        console.warn(`[${channelId}] تم تسجيل الخروج من الجهاز، مسح الجلسة وإعادة تهيئة QR`);
-        await clearSessionFromSupabase(channelId);
-        setTimeout(() => startChannelSession(channel, true), 2500);
-      } else {
-        console.log(`[${channelId}] انقطع الاتصال مؤقتاً (كود: ${statusCode})، جاري إعادة الاتصال...`);
-        setTimeout(() => startChannelSession(channel, false), 3000);
-      }
-    }
-  });
-
-  sock.ev.on('messages.upsert', async ({ messages, type }) => {
-    if (type !== 'notify' || !Array.isArray(messages)) return;
-
-    for (const msg of messages) {
-      if (!msg.message || msg.key?.fromMe) continue;
-      const remoteJid = msg.key?.remoteJid || '';
-      if (!remoteJid || remoteJid.endsWith('@g.us') || remoteJid === 'status@broadcast') continue;
-
-      const senderPhone = jidToPhone(remoteJid);
-      const senderName = msg.pushName || senderPhone;
-
-      const text =
-        msg.message.conversation ||
-        msg.message.extendedTextMessage?.text ||
-        msg.message.imageMessage?.caption ||
-        msg.message.documentMessage?.caption ||
-        '';
-
-      let mediaUrl = '';
-      let mediaType = '';
-      let fileName = '';
-
-      const imageMsg = msg.message.imageMessage;
-      const docMsg = msg.message.documentMessage;
-
-      if (imageMsg || docMsg) {
+      if (qr) {
+        stateEntry.qr = qr;
+        stateEntry.status = 'qr';
         try {
-          const buffer = await downloadMediaMessage(msg, 'buffer', {}, {
-            logger: pino({ level: 'silent' }),
-            reuploadRequest: sock.updateMediaMessage
-          });
-
-          mediaType = imageMsg ? (imageMsg.mimetype || 'image/jpeg') : (docMsg.mimetype || 'application/octet-stream');
-          const rawFileName = docMsg?.fileName || (imageMsg ? `image_${Date.now()}.jpg` : `file_${Date.now()}`);
-          fileName = rawFileName;
-
-          const ext = (rawFileName.split('.').pop() || 'bin').replace(/[^a-z0-9]/gi, '').toLowerCase();
-          const storagePath = `incoming/${channelId}/${Date.now()}_${Math.random().toString(36).slice(2, 7)}.${ext}`;
-
-          const { error: upErr } = await supabase.storage
-            .from(STORAGE_BUCKET)
-            .upload(storagePath, buffer, { contentType: mediaType, upsert: false });
-
-          if (!upErr) {
-            const { data: pub } = supabase.storage.from(STORAGE_BUCKET).getPublicUrl(storagePath);
-            mediaUrl = pub?.publicUrl || '';
-          }
-        } catch (err) {
-          console.error(`[${channelId}] خطأ تحميل مرفق وارد:`, err.message);
+          stateEntry.qrImage = await QRCode.toDataURL(qr, { width: 260, margin: 2 });
+        } catch (_) {
+          stateEntry.qrImage = null;
         }
       }
 
-      await logIncomingMessageToSupabase({
-        channelId,
-        senderPhone,
-        senderName,
-        text,
-        mediaUrl,
-        mediaType,
-        fileName,
-        waMsgId: msg.key?.id || ''
-      });
-    }
-  });
+      if (connection === 'open') {
+        stateEntry.status = 'connected';
+        stateEntry.qr = null;
+        stateEntry.qrImage = null;
+        stateEntry.hasSavedSession = true;
+        const connectedPhone = jidToPhone(sock.user?.id || '');
+        if (connectedPhone) stateEntry.phone = connectedPhone;
+        await persistNow();
+        console.log(`[${channelId} - ${stateEntry.name}] متصل (${stateEntry.phone})`);
+      }
+
+      if (connection === 'close') {
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
+        const loggedOut = statusCode === DisconnectReason.loggedOut;
+
+        if (loggedOut) {
+          stateEntry.status = 'unlinked';
+          stateEntry.qr = null;
+          stateEntry.qrImage = null;
+          stateEntry.hasSavedSession = false;
+          await clearSessionFromSupabase(channelId);
+          console.warn(`[${channelId}] تم تسجيل الخروج من الجوال، الحالة أصبحت غير مرتبط`);
+          return;
+        }
+
+        // إذا كانت القناة محفوظة مسبقاً نحاول إعادتها مرة واحدة فقط دون حلقة تذبذب مزعجة
+        if (stateEntry.hasSavedSession) {
+          stateEntry.status = 'unlinked';
+          stateEntry.qr = null;
+          stateEntry.qrImage = null;
+          setTimeout(() => {
+            if (sessionsMap.get(channelId)?.status !== 'connected') {
+              startChannelSession(channel, false);
+            }
+          }, 5000);
+        } else {
+          stateEntry.status = 'unlinked';
+        }
+      }
+    });
+
+    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+      if (type !== 'notify' || !Array.isArray(messages)) return;
+
+      for (const msg of messages) {
+        if (!msg.message || msg.key?.fromMe) continue;
+        const remoteJid = msg.key?.remoteJid || '';
+        if (!remoteJid || remoteJid.endsWith('@g.us') || remoteJid === 'status@broadcast') continue;
+
+        const senderPhone = jidToPhone(remoteJid);
+        const senderName = msg.pushName || senderPhone;
+
+        const text =
+          msg.message.conversation ||
+          msg.message.extendedTextMessage?.text ||
+          msg.message.imageMessage?.caption ||
+          msg.message.documentMessage?.caption ||
+          '';
+
+        let mediaUrl = '';
+        let mediaType = '';
+        let fileName = '';
+
+        const imageMsg = msg.message.imageMessage;
+        const docMsg = msg.message.documentMessage;
+
+        if (imageMsg || docMsg) {
+          try {
+            const buffer = await downloadMediaMessage(msg, 'buffer', {}, {
+              logger: pino({ level: 'silent' }),
+              reuploadRequest: sock.updateMediaMessage
+            });
+
+            mediaType = imageMsg ? (imageMsg.mimetype || 'image/jpeg') : (docMsg.mimetype || 'application/octet-stream');
+            const rawFileName = docMsg?.fileName || (imageMsg ? `image_${Date.now()}.jpg` : `file_${Date.now()}`);
+            fileName = rawFileName;
+
+            const ext = (rawFileName.split('.').pop() || 'bin').replace(/[^a-z0-9]/gi, '').toLowerCase();
+            const storagePath = `incoming/${channelId}/${Date.now()}_${Math.random().toString(36).slice(2, 7)}.${ext}`;
+
+            const { error: upErr } = await supabase.storage
+              .from(STORAGE_BUCKET)
+              .upload(storagePath, buffer, { contentType: mediaType, upsert: false });
+
+            if (!upErr) {
+              const { data: pub } = supabase.storage.from(STORAGE_BUCKET).getPublicUrl(storagePath);
+              mediaUrl = pub?.publicUrl || '';
+            }
+          } catch (err) {
+            console.error(`[${channelId}] خطأ تحميل مرفق وارد:`, err.message);
+          }
+        }
+
+        await logIncomingMessageToSupabase({
+          channelId,
+          senderPhone,
+          senderName,
+          text,
+          mediaUrl,
+          mediaType,
+          fileName,
+          waMsgId: msg.key?.id || ''
+        });
+      }
+    });
+  } catch (err) {
+    stateEntry.isStarting = false;
+    stateEntry.status = 'unlinked';
+    console.error(`[${channelId}] خطأ تشغيل الجلسة:`, err.message);
+  }
+
+  return stateEntry;
 }
 
-async function syncAllPhoneChannels() {
-  const { data: chList, error } = await supabase
-    .from('channels')
-    .select('*')
-    .eq('type', 'phone')
-    .order('id', { ascending: true });
+// تحميل القنوات من جدول channels وعرض حالتها الحقيقية،
+// وتشغيل جلسة واتساب فقط للقنوات التي تملك جلسة محفوظة في whatsapp_sessions
+async function initChannelsAndSavedSessions() {
+  const [{ data: chList }, { data: savedList }] = await Promise.all([
+    supabase.from('channels').select('*').eq('type', 'phone').order('id', { ascending: true }),
+    supabase.from('whatsapp_sessions').select('channel_id')
+  ]);
 
-  if (error || !Array.isArray(chList)) return;
+  const savedSet = new Set((savedList || []).map(row => String(row.channel_id)));
+  if (!Array.isArray(chList)) return;
 
   for (const ch of chList) {
-    if (!sessionsMap.has(String(ch.id))) {
+    const channelId = String(ch.id);
+    const hasSaved = savedSet.has(channelId);
+
+    sessionsMap.set(channelId, {
+      sock: null,
+      status: hasSaved ? 'restoring' : 'unlinked',
+      qr: null,
+      qrImage: null,
+      phone: normalizePhone(ch.value),
+      name: ch.name || channelId,
+      hasSavedSession: hasSaved,
+      channelData: ch,
+      isStarting: false
+    });
+
+    if (hasSaved) {
       await startChannelSession(ch, false);
-      await new Promise((r) => setTimeout(r, 800));
+      await new Promise((r) => setTimeout(r, 700));
     }
   }
 }
@@ -394,8 +456,8 @@ app.get('/status', (req, res) => {
     channelId,
     name: s.name,
     phone: s.phone,
-    status: s.status,
-    hasQr: Boolean(s.qr),
+    status: s.status === 'connected' ? 'connected' : (s.status === 'qr' ? 'qr' : 'unlinked'),
+    hasQr: Boolean(s.qrImage),
     connected: s.status === 'connected'
   }));
 
@@ -410,15 +472,27 @@ app.get('/status', (req, res) => {
 
 app.get('/qr', async (req, res) => {
   const requestedId = req.query.channelId ? String(req.query.channelId) : '';
+  const wantFresh = req.query.fresh === '1';
 
-  if (requestedId && !sessionsMap.has(requestedId)) {
-    const { data: ch } = await supabase
-      .from('channels')
-      .select('*')
-      .eq('id', requestedId)
-      .maybeSingle();
-    if (ch) {
-      await startChannelSession(ch, false);
+  if (requestedId) {
+    let entry = sessionsMap.get(requestedId);
+    if (!entry) {
+      const { data: ch } = await supabase
+        .from('channels')
+        .select('*')
+        .eq('id', requestedId)
+        .maybeSingle();
+      if (ch) {
+        entry = await startChannelSession(ch, wantFresh);
+      }
+    } else if (wantFresh || (entry.status !== 'connected' && !entry.qrImage && !entry.isStarting)) {
+      await startChannelSession(entry.channelData, wantFresh);
+      // ننتظر حتى 4 ثوانٍ لتوليد أول QR إن أمكن
+      for (let i = 0; i < 8; i++) {
+        await new Promise(r => setTimeout(r, 500));
+        const curr = sessionsMap.get(requestedId);
+        if (curr?.qrImage || curr?.status === 'connected') break;
+      }
     }
   }
 
@@ -427,21 +501,26 @@ app.get('/qr', async (req, res) => {
     name: s.name,
     phone: s.phone,
     status: s.status,
-    qr: s.qr
+    qrImage: s.qrImage
   }));
 
   const target = requestedId
     ? allSessions.find(s => s.id === requestedId)
-    : allSessions.find(s => s.status === 'qr') || allSessions[0] || null;
+    : allSessions.find(s => s.qrImage) || null;
 
   const rowsHtml = allSessions.map(s => {
     const isSelected = target && target.id === s.id;
     const isConnected = s.status === 'connected';
-    const badgeBg = isConnected ? '#dcfce7' : (s.status === 'qr' ? '#fef3c7' : '#f1f5f9');
-    const badgeColor = isConnected ? '#166534' : (s.status === 'qr' ? '#92400e' : '#334155');
-    const statusLabel = isConnected
+    const hasQr = Boolean(s.qrImage);
+
+    const statusText = isConnected
       ? 'متصل'
-      : (s.status === 'qr' ? 'جاهز QR' : (s.status === 'connecting' ? 'جاري الاتصال' : 'غير متصل'));
+      : hasQr
+        ? 'جاهز للمسح'
+        : 'غير مرتبط';
+
+    const badgeBg = isConnected ? '#dcfce7' : (hasQr ? '#fef3c7' : '#f1f5f9');
+    const badgeColor = isConnected ? '#166534' : (hasQr ? '#92400e' : '#475569');
 
     return `
       <tr style="background:${isSelected ? '#eff6ff' : '#ffffff'};border-bottom:1px solid #e2e8f0;">
@@ -450,13 +529,13 @@ app.get('/qr', async (req, res) => {
         <td style="padding:12px 14px;direction:ltr;text-align:right;color:#334155;">${s.phone || '-'}</td>
         <td style="padding:12px 14px;">
           <span style="display:inline-block;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:bold;background:${badgeBg};color:${badgeColor};">
-            ${statusLabel}
+            ${statusText}
           </span>
         </td>
         <td style="padding:12px 14px;">
-          <a href="/qr?channelId=${encodeURIComponent(s.id)}"
+          <a href="/qr?channelId=${encodeURIComponent(s.id)}&fresh=1"
              style="display:inline-block;padding:6px 12px;border-radius:8px;text-decoration:none;font-size:13px;font-weight:bold;background:#0f172a;color:#ffffff;">
-            ${isConnected ? 'عرض الحالة' : 'ربط / QR'}
+            ${isConnected ? 'إعادة ربط' : 'ربط / QR'}
           </a>
         </td>
       </tr>
@@ -464,24 +543,32 @@ app.get('/qr', async (req, res) => {
   }).join('');
 
   const qrPanelHtml = !target
-    ? `<p style="margin:0;color:#475569;">لا توجد قنوات هاتف مسجلة حالياً.</p>`
+    ? `<p style="margin:0;color:#475569;">اختر قناة من الجدول واضغط <b>ربط / QR</b> لإظهار رمز الربط الخاص بها.</p>`
     : target.status === 'connected'
       ? `<div style="padding:16px;background:#f0fdf4;border:1px solid #86efac;border-radius:10px;">
            <div style="font-weight:bold;color:#15803d;margin-bottom:4px;">القناة (${target.id} - ${target.name}) متصلة</div>
            <div style="color:#166534;font-size:14px;">الرقم: ${target.phone || '-'}</div>
          </div>`
-      : target.qr
+      : target.qrImage
         ? `<div>
              <div style="font-weight:bold;margin-bottom:10px;color:#0f172a;">امسح الرمز لقناة: ${target.id} — ${target.name} (${target.phone || '-'})</div>
-             <img src="https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(target.qr)}" alt="WhatsApp QR" style="border:1px solid #e2e8f0;border-radius:10px;padding:8px;background:#fff;" />
+             <img src="${target.qrImage}" alt="WhatsApp QR" style="border:1px solid #e2e8f0;border-radius:10px;padding:8px;background:#fff;" />
+             <div style="margin-top:10px;">
+               <a href="/qr?channelId=${encodeURIComponent(target.id)}&fresh=1" style="font-size:13px;color:#0f172a;">تحديث رمز QR</a>
+             </div>
            </div>`
-        : `<p style="margin:0;color:#475569;">جاري تجهيز رمز QR لقناة <b>${target.id} — ${target.name}</b>... سيتم التحديث تلقائياً.</p>`;
+        : `<div>
+             <p style="margin:0 0 10px;color:#475569;">لم يظهر رمز QR لقناة <b>${target.id} — ${target.name}</b> بعد.</p>
+             <a href="/qr?channelId=${encodeURIComponent(target.id)}&fresh=1"
+                style="display:inline-block;padding:8px 14px;border-radius:8px;background:#0f172a;color:#fff;text-decoration:none;font-size:13px;">
+               توليد رمز QR الآن
+             </a>
+           </div>`;
 
   res.send(`
     <html dir="rtl" lang="ar">
       <head>
         <meta charset="utf-8" />
-        <meta http-equiv="refresh" content="7" />
         <title>إدارة وربط قنوات الواتساب</title>
       </head>
       <body style="font-family:Tahoma,Arial,sans-serif;background:#f8fafc;margin:0;padding:24px;color:#0f172a;">
@@ -510,7 +597,7 @@ app.get('/qr', async (req, res) => {
           </div>
 
           <p style="text-align:center;color:#64748b;font-size:13px;margin-top:14px;">
-            تحديث تلقائي كل 7 ثوانٍ • <a href="/status">عرض JSON الحالة</a>
+            <a href="/qr">تحديث الجدول</a> • <a href="/status">عرض JSON الحالة</a>
           </p>
         </div>
       </body>
@@ -519,7 +606,7 @@ app.get('/qr', async (req, res) => {
 });
 
 app.post('/sync-channels', async (req, res) => {
-  await syncAllPhoneChannels();
+  await initChannelsAndSavedSessions();
   res.json({ success: true });
 });
 
@@ -622,5 +709,5 @@ app.post('/send-whatsapp-media', async (req, res) => {
 
 app.listen(PORT, async () => {
   console.log(`Tawasulna WhatsApp Server running on port ${PORT}`);
-  await syncAllPhoneChannels();
+  await initChannelsAndSavedSessions();
 });
