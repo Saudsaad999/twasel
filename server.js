@@ -430,51 +430,89 @@ app.get('/qr', async (req, res) => {
     qr: s.qr
   }));
 
-  let target = requestedId
+  const target = requestedId
     ? allSessions.find(s => s.id === requestedId)
-    : allSessions.find(s => s.status === 'qr') || allSessions.find(s => s.status !== 'connected') || allSessions[0];
+    : allSessions.find(s => s.status === 'qr') || allSessions[0] || null;
 
-  const buttonsHtml = allSessions.map(s => {
+  const rowsHtml = allSessions.map(s => {
     const isSelected = target && target.id === s.id;
-    const badgeColor = s.status === 'connected' ? '#16a34a' : (s.status === 'qr' ? '#d97706' : '#64748b');
-    const badgeText = s.status === 'connected' ? 'متصل' : (s.status === 'qr' ? 'جاهز QR' : s.status);
+    const isConnected = s.status === 'connected';
+    const badgeBg = isConnected ? '#dcfce7' : (s.status === 'qr' ? '#fef3c7' : '#f1f5f9');
+    const badgeColor = isConnected ? '#166534' : (s.status === 'qr' ? '#92400e' : '#334155');
+    const statusLabel = isConnected
+      ? 'متصل'
+      : (s.status === 'qr' ? 'جاهز QR' : (s.status === 'connecting' ? 'جاري الاتصال' : 'غير متصل'));
+
     return `
-      <a href="/qr?channelId=${encodeURIComponent(s.id)}"
-         style="display:inline-flex;align-items:center;gap:8px;padding:8px 14px;margin:4px;border-radius:10px;text-decoration:none;font-weight:bold;border:2px solid ${isSelected ? '#0f172a' : '#e2e8f0'};background:${isSelected ? '#f1f5f9' : '#fff'};color:#0f172a;">
-        <span>${s.id} - ${s.name}</span>
-        <span style="background:${badgeColor};color:#fff;padding:2px 8px;border-radius:999px;font-size:12px;">${badgeText}</span>
-      </a>
+      <tr style="background:${isSelected ? '#eff6ff' : '#ffffff'};border-bottom:1px solid #e2e8f0;">
+        <td style="padding:12px 14px;font-weight:bold;color:#0f172a;">${s.id}</td>
+        <td style="padding:12px 14px;color:#0f172a;">${s.name}</td>
+        <td style="padding:12px 14px;direction:ltr;text-align:right;color:#334155;">${s.phone || '-'}</td>
+        <td style="padding:12px 14px;">
+          <span style="display:inline-block;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:bold;background:${badgeBg};color:${badgeColor};">
+            ${statusLabel}
+          </span>
+        </td>
+        <td style="padding:12px 14px;">
+          <a href="/qr?channelId=${encodeURIComponent(s.id)}"
+             style="display:inline-block;padding:6px 12px;border-radius:8px;text-decoration:none;font-size:13px;font-weight:bold;background:#0f172a;color:#ffffff;">
+            ${isConnected ? 'عرض الحالة' : 'ربط / QR'}
+          </a>
+        </td>
+      </tr>
     `;
   }).join('');
 
-  const qrBlock = !target
-    ? `<p>لا توجد قنوات هاتف مسجلة حالياً.</p>`
+  const qrPanelHtml = !target
+    ? `<p style="margin:0;color:#475569;">لا توجد قنوات هاتف مسجلة حالياً.</p>`
     : target.status === 'connected'
-      ? `<div style="padding:20px;background:#f0fdf4;border:1px solid #86efac;border-radius:12px;display:inline-block;">
-           <h3 style="color:#15803d;margin:0 0 6px;">القناة (${target.id} - ${target.name}) متصلة بنجاح</h3>
-           <p style="margin:0;color:#166534;">الرقم: ${target.phone || 'غير محدد'}</p>
+      ? `<div style="padding:16px;background:#f0fdf4;border:1px solid #86efac;border-radius:10px;">
+           <div style="font-weight:bold;color:#15803d;margin-bottom:4px;">القناة (${target.id} - ${target.name}) متصلة</div>
+           <div style="color:#166534;font-size:14px;">الرقم: ${target.phone || '-'}</div>
          </div>`
       : target.qr
         ? `<div>
-             <h3>امسح الرمز لقناة: ${target.id} — ${target.name} (${target.phone})</h3>
-             <img src="https://api.qrserver.com/v1/create-qr-code/?size=280x280&data=${encodeURIComponent(target.qr)}" alt="WhatsApp QR" />
+             <div style="font-weight:bold;margin-bottom:10px;color:#0f172a;">امسح الرمز لقناة: ${target.id} — ${target.name} (${target.phone || '-'})</div>
+             <img src="https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(target.qr)}" alt="WhatsApp QR" style="border:1px solid #e2e8f0;border-radius:10px;padding:8px;background:#fff;" />
            </div>`
-        : `<p>جاري تجهيز رمز QR لقناة <b>${target.id} — ${target.name}</b>... انتظر ثوانٍ وسيتم التحديث تلقائياً.</p>`;
+        : `<p style="margin:0;color:#475569;">جاري تجهيز رمز QR لقناة <b>${target.id} — ${target.name}</b>... سيتم التحديث تلقائياً.</p>`;
 
   res.send(`
     <html dir="rtl" lang="ar">
       <head>
         <meta charset="utf-8" />
         <meta http-equiv="refresh" content="7" />
-        <title>ربط قنوات الواتساب - تواصلنا</title>
+        <title>إدارة وربط قنوات الواتساب</title>
       </head>
-      <body style="font-family:sans-serif;text-align:center;padding:30px;background:#f8fafc;">
-        <h2 style="margin-bottom:10px;">إدارة وربط قنوات الواتساب</h2>
-        <div style="max-width:900px;margin:0 auto 24px;">${buttonsHtml}</div>
-        <div style="background:#fff;max-width:520px;margin:0 auto;padding:24px;border-radius:16px;box-shadow:0 4px 16px rgba(0,0,0,.06);">
-          ${qrBlock}
+      <body style="font-family:Tahoma,Arial,sans-serif;background:#f8fafc;margin:0;padding:24px;color:#0f172a;">
+        <div style="max-width:980px;margin:0 auto;">
+          <h2 style="margin:0 0 16px;text-align:center;">إدارة وربط قنوات الواتساب</h2>
+
+          <div style="background:#fff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;margin-bottom:20px;box-shadow:0 2px 8px rgba(0,0,0,.04);">
+            <table style="width:100%;border-collapse:collapse;text-align:right;">
+              <thead>
+                <tr style="background:#f1f5f9;border-bottom:2px solid #cbd5e1;color:#1e293b;font-size:14px;">
+                  <th style="padding:12px 14px;">المعرف</th>
+                  <th style="padding:12px 14px;">اسم القناة</th>
+                  <th style="padding:12px 14px;">الرقم</th>
+                  <th style="padding:12px 14px;">الحالة</th>
+                  <th style="padding:12px 14px;">الإجراء</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${rowsHtml || `<tr><td colspan="5" style="padding:16px;text-align:center;color:#64748b;">لا توجد قنوات</td></tr>`}
+              </tbody>
+            </table>
+          </div>
+
+          <div style="background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:20px;text-align:center;box-shadow:0 2px 8px rgba(0,0,0,.04);">
+            ${qrPanelHtml}
+          </div>
+
+          <p style="text-align:center;color:#64748b;font-size:13px;margin-top:14px;">
+            تحديث تلقائي كل 7 ثوانٍ • <a href="/status">عرض JSON الحالة</a>
+          </p>
         </div>
-        <p style="color:#64748b;font-size:13px;margin-top:16px;">يتم تحديث الصفحة تلقائياً كل 7 ثوانٍ • <a href="/status">عرض JSON الحالة</a></p>
       </body>
     </html>
   `);
