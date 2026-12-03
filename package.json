@@ -1,5 +1,6 @@
 {
   "name": "cool",
+  "type": "module",
   "dependencies": {
     "@supabase/supabase-js": "^2.119.0",
     "@whiskeysockets/baileys": "^7.0.0-rc14",
