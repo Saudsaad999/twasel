@@ -31,11 +31,11 @@
       <div class="space-y-4 text-right">
         <div>
           <label class="block text-xs font-bold text-slate-700 mb-1">اسم المستخدم (Username)</label>
-          <input type="text" id="login-username" value="saud" class="w-full border border-slate-300 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:border-emerald-600" />
+          <input type="text" id="login-username" value="" autocomplete="username" class="w-full border border-slate-300 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:border-emerald-600" />
         </div>
         <div>
           <label class="block text-xs font-bold text-slate-700 mb-1">الرمز السري (PIN Code)</label>
-          <input type="password" id="login-pin" value="1234" class="w-full border border-slate-300 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:border-emerald-600" />
+          <input type="password" id="login-pin" value="" autocomplete="current-password" class="w-full border border-slate-300 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:border-emerald-600" />
         </div>
 
         <div id="login-error" class="bg-rose-50 border border-rose-200 text-rose-700 p-3 rounded-xl text-xs text-center hidden font-bold">
@@ -1169,10 +1169,38 @@
       return { url: '', base64 };
     }
 
+    // ترويسات تعريف الموظف لسيرفر الواتساب (يتحقق منها السيرفر إذا فعّلت ENFORCE_AGENT_AUTH)
+    function waHeaders() {
+      const h = { 'Content-Type': 'application/json' };
+      if (currentUser?.id != null) h['x-agent-id'] = String(currentUser.id);
+      if (currentUser?.pin_code != null) h['x-agent-pin'] = String(currentUser.pin_code);
+      return h;
+    }
+
+    // نعيد جلب بيانات الموظف من القاعدة بدل الثقة بالنسخة المحفوظة في المتصفح
+    // (عشان ما أحد يعدّل is_admin بيده، ولو تغيّر الرمز أو انحذف الموظف يطلع تلقائياً)
+    async function revalidateStoredUser(stored) {
+      try {
+        const { data, error } = await dbClient.from('agents').select('*').eq('id', stored.id).maybeSingle();
+        if (error) return stored; // مشكلة اتصال: نكمل بالنسخة المحفوظة مؤقتاً
+        if (!data || String(data.pin_code) !== String(stored.pin_code)) return null;
+        localStorage.setItem('tawasulna_user', JSON.stringify(data));
+        return data;
+      } catch (_) {
+        return stored;
+      }
+    }
+
     window.addEventListener('DOMContentLoaded', async () => {
       const storedUser = localStorage.getItem('tawasulna_user');
       if (storedUser) {
-        currentUser = JSON.parse(storedUser);
+        let parsed = null;
+        try { parsed = JSON.parse(storedUser); } catch (_) {}
+        currentUser = parsed ? await revalidateStoredUser(parsed) : null;
+        if (!currentUser) {
+          localStorage.removeItem('tawasulna_user');
+          return;
+        }
         document.getElementById('login-screen').classList.add('hidden');
         document.getElementById('app-container').classList.remove('hidden');
 
@@ -1288,10 +1316,13 @@
 
       await fetchConversations();
 
+      // نجمع الرسائل اللي توصل ورا بعض ونحدّث مرة وحدة بدل تحديث مع كل رسالة
+      let refreshTimer = null;
       dbClient
         .channel('public:messages')
         .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages' }, () => {
-          fetchConversations();
+          clearTimeout(refreshTimer);
+          refreshTimer = setTimeout(fetchConversations, 400);
         })
         .subscribe();
     }
@@ -1303,6 +1334,13 @@
         .order('updated_at', { ascending: false });
 
       if (!error && data) {
+        // ترتيب الرسائل داخل كل محادثة حسب وقت الإرسال (قاعدة البيانات ما تضمن الترتيب)
+        data.forEach(c => {
+          if (Array.isArray(c.messages)) {
+            c.messages.sort((a, b) =>
+              (new Date(a.created_at || 0) - new Date(b.created_at || 0)) || ((a.id || 0) - (b.id || 0)));
+          }
+        });
         conversations = data;
         await syncIncomingQuestionsToDb(conversations);
         if (!activeConversationId && conversations.length > 0) {
@@ -1421,7 +1459,15 @@
     function openConversation(id) {
       activeConversationId = id;
       const conv = conversations.find(c => c.id === id);
-      if (conv) { replyChannelId = conv.channel_id; }
+      if (conv) {
+        replyChannelId = conv.channel_id;
+        // تعليم المحادثة كمقروءة عند فتحها
+        if (conv.unread) {
+          conv.unread = false;
+          renderSidebar();
+          dbClient.from('conversations').update({ unread: false }).eq('id', id).then(() => {});
+        }
+      }
       clearPendingAttachment();
       isMobileChatView = true;
       renderConversations();
@@ -1526,7 +1572,7 @@
         try {
           const mediaRes = await fetch(`${WA_SERVER_URL}/send-whatsapp-media`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: waHeaders(),
             body: JSON.stringify({
               phone: normalizePhone(phone),
               message: message || '',
@@ -1549,7 +1595,7 @@
 
       const res = await fetch(`${WA_SERVER_URL}/send-whatsapp`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: waHeaders(),
         body: JSON.stringify({
           phone: normalizePhone(phone),
           message: combinedText,
@@ -1799,7 +1845,7 @@
       }
 
       if (type === 'phone') {
-        fetch(`${WA_SERVER_URL}/sync-channels`, { method: 'POST' }).catch(() => {});
+        fetch(`${WA_SERVER_URL}/sync-channels`, { method: 'POST', headers: waHeaders() }).catch(() => {});
       }
 
       const { data: chData } = await dbClient.from('channels').select('*');
