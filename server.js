@@ -20,7 +20,57 @@ const SUPABASE_URL = process.env.SUPABASE_URL || 'https://veeydctazdsjbcbymrbb.s
 const SUPABASE_KEY = process.env.SUPABASE_KEY || 'sb_publishable_wEj9ef1Qkvfqx2OlVxikVA_m4p4Ubz3';
 const STORAGE_BUCKET = process.env.STORAGE_BUCKET || 'chat-attachments';
 
+// ===== إعدادات الحماية (كلها اختيارية: إذا ما انضبطت يبقى السيرفر شغال مثل قبل) =====
+// PANEL_PASSWORD: كلمة مرور لصفحة /qr ولروابط إعادة الربط والمزامنة
+const PANEL_PASSWORD = process.env.PANEL_PASSWORD || '';
+// ENFORCE_AGENT_AUTH=1: يرفض أي إرسال ما معه رقم موظف ورمزه الصحيح من جدول agents
+const ENFORCE_AGENT_AUTH = process.env.ENFORCE_AGENT_AUTH === '1';
+
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
+
+// ==========================================
+// أدوات الحماية
+// ==========================================
+function requirePanelPassword(req, res, next) {
+  if (!PANEL_PASSWORD) return next();
+  const header = req.headers.authorization || '';
+  const [scheme, encoded] = header.split(' ');
+  if (scheme === 'Basic' && encoded) {
+    const decoded = Buffer.from(encoded, 'base64').toString('utf8');
+    const password = decoded.slice(decoded.indexOf(':') + 1);
+    if (password === PANEL_PASSWORD) return next();
+  }
+  res.set('WWW-Authenticate', 'Basic realm="Tawasulna", charset="UTF-8"');
+  return res.status(401).send('مطلوب كلمة مرور لوحة الربط');
+}
+
+const agentAuthCache = new Map(); // agentId -> { pin, expires }
+async function requireAgent(req, res, next) {
+  const agentId = String(req.headers['x-agent-id'] || '');
+  const agentPin = String(req.headers['x-agent-pin'] || '');
+
+  if (!agentId || !agentPin) {
+    if (!ENFORCE_AGENT_AUTH) return next();
+    return res.status(401).json({ success: false, error: 'سجّل دخولك من جديد' });
+  }
+
+  const cached = agentAuthCache.get(agentId);
+  if (cached && cached.expires > Date.now()) {
+    if (cached.pin === agentPin) return next();
+    return res.status(401).json({ success: false, error: 'بيانات الموظف غير صحيحة' });
+  }
+
+  try {
+    const { data } = await supabase.from('agents').select('id, pin_code').eq('id', agentId).maybeSingle();
+    if (data && String(data.pin_code) === agentPin) {
+      agentAuthCache.set(agentId, { pin: agentPin, expires: Date.now() + 5 * 60 * 1000 });
+      return next();
+    }
+  } catch (_) {}
+
+  if (!ENFORCE_AGENT_AUTH) return next();
+  return res.status(401).json({ success: false, error: 'بيانات الموظف غير صحيحة' });
+}
 
 // channelId -> { sock, status, qr, qrImage, phone, name, hasSavedSession, channelData, isStarting }
 const sessionsMap = new Map();
@@ -41,6 +91,37 @@ function phoneToJid(phone) {
     clean = '966' + clean;
   }
   return `${clean}@s.whatsapp.net`;
+}
+
+// واتساب صار يرسل بعض الرسائل بمعرّف @lid بدل رقم الجوال.
+// نحاول نطلع رقم الجوال الحقيقي، وإذا ما قدرنا نرجع المعرّف كما هو.
+async function resolveSenderPhone(sock, msg) {
+  const remoteJid = msg.key?.remoteJid || '';
+  if (!remoteJid.endsWith('@lid')) return jidToPhone(remoteJid);
+
+  const alt = msg.key?.remoteJidAlt || msg.key?.senderPn || '';
+  if (alt && alt.endsWith('@s.whatsapp.net')) return jidToPhone(alt);
+
+  try {
+    const pn = await sock.signalRepository?.lidMapping?.getPNForLID(remoteJid);
+    if (pn) return jidToPhone(pn);
+  } catch (_) {}
+
+  return jidToPhone(remoteJid);
+}
+
+// تحديد عنوان الإرسال: إذا الرقم المخزن هو معرّف lid قديم، نرسل له على @lid
+async function resolveSendJid(sock, phone) {
+  const clean = normalizePhone(phone);
+  try {
+    const pn = await sock.signalRepository?.lidMapping?.getPNForLID(`${clean}@lid`);
+    if (pn) return `${jidToPhone(pn)}@s.whatsapp.net`;
+  } catch (_) {}
+  return phoneToJid(clean);
+}
+
+function makeTicket() {
+  return '#T-' + Date.now().toString(36).toUpperCase().slice(-6);
 }
 
 // ==========================================
@@ -133,7 +214,7 @@ async function logIncomingMessageToSupabase({
       .maybeSingle();
 
     if (!conv) {
-      const ticket = '#T-' + Math.floor(1000 + Math.random() * 9000);
+      const ticket = makeTicket();
       const { data: created, error: convErr } = await supabase
         .from('conversations')
         .insert([{
@@ -205,14 +286,29 @@ async function logIncomingMessageToSupabase({
 // ==========================================
 // 3. تهيئة وتشغيل جلسة واتساب لقناة محددة
 // ==========================================
-async function startChannelSession(channel, forceFresh = false) {
+const startingLocks = new Set();
+
+async function startChannelSession(channel, forceFresh = false, preloaded = null) {
   const channelId = String(channel.id);
 
   let stateEntry = sessionsMap.get(channelId);
-  if (stateEntry?.isStarting) return stateEntry;
+  if (startingLocks.has(channelId)) return stateEntry;
+  startingLocks.add(channelId);
 
-  if (forceFresh) {
-    await clearSessionFromSupabase(channelId);
+  try {
+    return await startChannelSessionInner(channel, channelId, stateEntry, forceFresh, preloaded);
+  } finally {
+    startingLocks.delete(channelId);
+  }
+}
+
+async function startChannelSessionInner(channel, channelId, stateEntry, forceFresh, preloaded) {
+  // إيقاف الجلسة القديمة لنفس القناة (مع حفظ آخر مفاتيحها) قبل فتح جلسة جديدة
+  if (stateEntry) {
+    try {
+      if (forceFresh) stateEntry.dispose?.();
+      else await stateEntry.flushAndDispose?.();
+    } catch (_) {}
   }
 
   if (stateEntry?.sock) {
@@ -222,9 +318,13 @@ async function startChannelSession(channel, forceFresh = false) {
     } catch (_) {}
   }
 
+  if (forceFresh) {
+    await clearSessionFromSupabase(channelId);
+  }
+
   const loaded = forceFresh
     ? { hasSaved: false, creds: initAuthCreds(), keysStore: {} }
-    : await loadAuthStateFromSupabase(channelId);
+    : (preloaded || await loadAuthStateFromSupabase(channelId));
 
   stateEntry = {
     sock: null,
@@ -242,7 +342,25 @@ async function startChannelSession(channel, forceFresh = false) {
   try {
     const { version } = await fetchLatestBaileysVersion();
     const { creds, keysStore } = loaded;
-    const persistNow = () => saveAuthStateToSupabase(channelId, creds, keysStore);
+
+    // الحفظ يتأخر ثانيتين ويتجمّع، بدل ما نكتب الجلسة كاملة مع كل تحديث مفاتيح
+    let persistTimer = null;
+    let disposed = false;
+    const persistNow = async () => {
+      if (persistTimer) { clearTimeout(persistTimer); persistTimer = null; }
+      if (disposed) return;
+      await saveAuthStateToSupabase(channelId, creds, keysStore);
+    };
+    const schedulePersist = () => {
+      if (disposed || persistTimer) return;
+      persistTimer = setTimeout(() => { persistTimer = null; persistNow(); }, 2000);
+    };
+    const dispose = () => {
+      disposed = true;
+      if (persistTimer) { clearTimeout(persistTimer); persistTimer = null; }
+    };
+    stateEntry.dispose = dispose;
+    stateEntry.flushAndDispose = async () => { await persistNow(); dispose(); };
 
     const sock = makeWASocket({
       version,
@@ -274,7 +392,7 @@ async function startChannelSession(channel, forceFresh = false) {
                 }
               }
             }
-            await persistNow();
+            schedulePersist();
           }
         }
       }
@@ -283,8 +401,8 @@ async function startChannelSession(channel, forceFresh = false) {
     stateEntry.sock = sock;
     stateEntry.isStarting = false;
 
-    sock.ev.on('creds.update', async () => {
-      await persistNow();
+    sock.ev.on('creds.update', () => {
+      schedulePersist();
     });
 
     sock.ev.on('connection.update', async (update) => {
@@ -305,6 +423,7 @@ async function startChannelSession(channel, forceFresh = false) {
         stateEntry.qr = null;
         stateEntry.qrImage = null;
         stateEntry.hasSavedSession = true;
+        stateEntry.retryCount = 0;
         const connectedPhone = jidToPhone(sock.user?.id || '');
         if (connectedPhone) stateEntry.phone = connectedPhone;
         await persistNow();
@@ -314,29 +433,50 @@ async function startChannelSession(channel, forceFresh = false) {
       if (connection === 'close') {
         const statusCode = lastDisconnect?.error?.output?.statusCode;
         const loggedOut = statusCode === DisconnectReason.loggedOut;
+        const restartRequired = statusCode === DisconnectReason.restartRequired;
+
+        stateEntry.qr = null;
+        stateEntry.qrImage = null;
+
+        // إذا هذي الجلسة استُبدلت بجلسة أحدث لنفس القناة، لا نسوي شيء
+        if (sessionsMap.get(channelId) !== stateEntry) {
+          dispose();
+          return;
+        }
 
         if (loggedOut) {
+          dispose();
           stateEntry.status = 'unlinked';
-          stateEntry.qr = null;
-          stateEntry.qrImage = null;
           stateEntry.hasSavedSession = false;
           await clearSessionFromSupabase(channelId);
           console.warn(`[${channelId}] تم تسجيل الخروج من الجوال، الحالة أصبحت غير مرتبط`);
           return;
         }
 
-        // إذا كانت القناة محفوظة مسبقاً نحاول إعادتها مرة واحدة فقط دون حلقة تذبذب مزعجة
+        // بعد مسح QR مباشرة واتساب يقطع بالرمز 515 ويطلب إعادة اتصال لإكمال الربط
+        if (restartRequired) {
+          await persistNow();
+          dispose();
+          stateEntry.status = 'restoring';
+          console.log(`[${channelId}] اكتمل المسح، جاري إكمال الربط...`);
+          // نمرر المفاتيح من الذاكرة مباشرة حتى لو تأخر حفظها في Supabase
+          startChannelSession(channel, false, { hasSaved: true, creds, keysStore });
+          return;
+        }
+
+        dispose();
+        stateEntry.status = 'unlinked';
+
+        // القنوات المربوطة مسبقاً نعيد محاولة ربطها بمهلة متزايدة (5ث، 10ث، ... حتى 5 دقائق)
         if (stateEntry.hasSavedSession) {
-          stateEntry.status = 'unlinked';
-          stateEntry.qr = null;
-          stateEntry.qrImage = null;
-          setTimeout(() => {
-            if (sessionsMap.get(channelId)?.status !== 'connected') {
-              startChannelSession(channel, false);
-            }
-          }, 5000);
-        } else {
-          stateEntry.status = 'unlinked';
+          const attempt = (stateEntry.retryCount || 0) + 1;
+          const delay = Math.min(5000 * attempt, 5 * 60 * 1000);
+          console.warn(`[${channelId}] انقطع الاتصال (${statusCode}). إعادة المحاولة بعد ${delay / 1000} ثانية`);
+          setTimeout(async () => {
+            if (sessionsMap.get(channelId) !== stateEntry) return;
+            const next = await startChannelSession(channel, false);
+            if (next) next.retryCount = attempt;
+          }, delay);
         }
       }
     });
@@ -349,7 +489,7 @@ async function startChannelSession(channel, forceFresh = false) {
         const remoteJid = msg.key?.remoteJid || '';
         if (!remoteJid || remoteJid.endsWith('@g.us') || remoteJid === 'status@broadcast') continue;
 
-        const senderPhone = jidToPhone(remoteJid);
+        const senderPhone = await resolveSenderPhone(sock, msg);
         const senderName = msg.pushName || senderPhone;
 
         const text =
@@ -429,6 +569,16 @@ async function initChannelsAndSavedSessions() {
     const channelId = String(ch.id);
     const hasSaved = savedSet.has(channelId);
 
+    // قناة شغالة أو قيد التشغيل: نحدّث بياناتها فقط ولا نلمس الاتصال
+    // (قبل كان الضغط على حفظ القناة يفتح جلسة ثانية لنفس الرقم ويقطع الأولى)
+    const existing = sessionsMap.get(channelId);
+    if (existing && (existing.sock || startingLocks.has(channelId))) {
+      existing.name = ch.name || channelId;
+      existing.channelData = ch;
+      if (existing.status !== 'connected') existing.phone = normalizePhone(ch.value);
+      continue;
+    }
+
     sessionsMap.set(channelId, {
       sock: null,
       status: hasSaved ? 'restoring' : 'unlinked',
@@ -470,9 +620,19 @@ app.get('/status', (req, res) => {
   });
 });
 
-app.get('/qr', async (req, res) => {
+function esc(v) {
+  return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+// صفحة صحة بسيطة، تنفع لخدمات الإبقاء على السيرفر صاحي (مثل UptimeRobot)
+app.get('/health', (req, res) => res.json({ ok: true }));
+
+app.get('/qr', requirePanelPassword, async (req, res) => {
   const requestedId = req.query.channelId ? String(req.query.channelId) : '';
-  const wantFresh = req.query.fresh === '1';
+  // قناة متصلة ما نفصلها إلا بتأكيد صريح (confirm=1)، عشان زيارة رابط بالغلط ما تفصل الرقم
+  const currentEntry = requestedId ? sessionsMap.get(requestedId) : null;
+  const wantFresh = req.query.fresh === '1' &&
+    (currentEntry?.status !== 'connected' || req.query.confirm === '1');
 
   if (requestedId) {
     let entry = sessionsMap.get(requestedId);
@@ -524,16 +684,17 @@ app.get('/qr', async (req, res) => {
 
     return `
       <tr style="background:${isSelected ? '#eff6ff' : '#ffffff'};border-bottom:1px solid #e2e8f0;">
-        <td style="padding:12px 14px;font-weight:bold;color:#0f172a;">${s.id}</td>
-        <td style="padding:12px 14px;color:#0f172a;">${s.name}</td>
-        <td style="padding:12px 14px;direction:ltr;text-align:right;color:#334155;">${s.phone || '-'}</td>
+        <td style="padding:12px 14px;font-weight:bold;color:#0f172a;">${esc(s.id)}</td>
+        <td style="padding:12px 14px;color:#0f172a;">${esc(s.name)}</td>
+        <td style="padding:12px 14px;direction:ltr;text-align:right;color:#334155;">${esc(s.phone || '-')}</td>
         <td style="padding:12px 14px;">
           <span style="display:inline-block;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:bold;background:${badgeBg};color:${badgeColor};">
             ${statusText}
           </span>
         </td>
         <td style="padding:12px 14px;">
-          <a href="/qr?channelId=${encodeURIComponent(s.id)}&fresh=1"
+          <a href="/qr?channelId=${encodeURIComponent(s.id)}&fresh=1${isConnected ? '&confirm=1' : ''}"
+             ${isConnected ? `onclick="return confirm('سيتم فصل الرقم الحالي وطلب ربط جديد. متأكد؟')"` : ''}
              style="display:inline-block;padding:6px 12px;border-radius:8px;text-decoration:none;font-size:13px;font-weight:bold;background:#0f172a;color:#ffffff;">
             ${isConnected ? 'إعادة ربط' : 'ربط / QR'}
           </a>
@@ -546,19 +707,19 @@ app.get('/qr', async (req, res) => {
     ? `<p style="margin:0;color:#475569;">اختر قناة من الجدول واضغط <b>ربط / QR</b> لإظهار رمز الربط الخاص بها.</p>`
     : target.status === 'connected'
       ? `<div style="padding:16px;background:#f0fdf4;border:1px solid #86efac;border-radius:10px;">
-           <div style="font-weight:bold;color:#15803d;margin-bottom:4px;">القناة (${target.id} - ${target.name}) متصلة</div>
-           <div style="color:#166534;font-size:14px;">الرقم: ${target.phone || '-'}</div>
+           <div style="font-weight:bold;color:#15803d;margin-bottom:4px;">القناة (${esc(target.id)} - ${esc(target.name)}) متصلة</div>
+           <div style="color:#166534;font-size:14px;">الرقم: ${esc(target.phone || '-')}</div>
          </div>`
       : target.qrImage
         ? `<div>
-             <div style="font-weight:bold;margin-bottom:10px;color:#0f172a;">امسح الرمز لقناة: ${target.id} — ${target.name} (${target.phone || '-'})</div>
+             <div style="font-weight:bold;margin-bottom:10px;color:#0f172a;">امسح الرمز لقناة: ${esc(target.id)} — ${esc(target.name)} (${esc(target.phone || '-')})</div>
              <img src="${target.qrImage}" alt="WhatsApp QR" style="border:1px solid #e2e8f0;border-radius:10px;padding:8px;background:#fff;" />
              <div style="margin-top:10px;">
                <a href="/qr?channelId=${encodeURIComponent(target.id)}&fresh=1" style="font-size:13px;color:#0f172a;">تحديث رمز QR</a>
              </div>
            </div>`
         : `<div>
-             <p style="margin:0 0 10px;color:#475569;">لم يظهر رمز QR لقناة <b>${target.id} — ${target.name}</b> بعد.</p>
+             <p style="margin:0 0 10px;color:#475569;">لم يظهر رمز QR لقناة <b>${esc(target.id)} — ${esc(target.name)}</b> بعد.</p>
              <a href="/qr?channelId=${encodeURIComponent(target.id)}&fresh=1"
                 style="display:inline-block;padding:8px 14px;border-radius:8px;background:#0f172a;color:#fff;text-decoration:none;font-size:13px;">
                توليد رمز QR الآن
@@ -605,12 +766,12 @@ app.get('/qr', async (req, res) => {
   `);
 });
 
-app.post('/sync-channels', async (req, res) => {
+app.post('/sync-channels', requireAgent, async (req, res) => {
   await initChannelsAndSavedSessions();
   res.json({ success: true });
 });
 
-app.post('/restart-channel', async (req, res) => {
+app.post('/restart-channel', requirePanelPassword, async (req, res) => {
   const { channelId, fresh } = req.body || {};
   if (!channelId) {
     return res.status(400).json({ success: false, error: 'channelId مطلوب' });
@@ -630,8 +791,9 @@ app.post('/restart-channel', async (req, res) => {
 });
 
 function resolveTargetSession(channelId) {
-  if (channelId && sessionsMap.has(String(channelId))) {
-    return sessionsMap.get(String(channelId));
+  // إذا الواجهة حددت القناة نرسل منها فقط، وما نرسل من رقم ثاني بدون علم الموظف
+  if (channelId) {
+    return sessionsMap.get(String(channelId)) || null;
   }
   for (const s of sessionsMap.values()) {
     if (s.status === 'connected') return s;
@@ -639,7 +801,7 @@ function resolveTargetSession(channelId) {
   return null;
 }
 
-app.post('/send-whatsapp', async (req, res) => {
+app.post('/send-whatsapp', requireAgent, async (req, res) => {
   try {
     const { phone, message, channelId } = req.body || {};
     if (!phone || !message) {
@@ -648,17 +810,17 @@ app.post('/send-whatsapp', async (req, res) => {
 
     const target = resolveTargetSession(channelId);
     if (!target || target.status !== 'connected' || !target.sock) {
-      return res.status(503).json({ success: false, error: 'جلسة الواتساب غير متصلة حالياً' });
+      return res.status(503).json({ success: false, error: 'رقم الواتساب لهذه القناة غير متصل حالياً، اربطه من صفحة /qr' });
     }
 
-    await target.sock.sendMessage(phoneToJid(phone), { text: String(message) });
+    await target.sock.sendMessage(await resolveSendJid(target.sock, phone), { text: String(message) });
     return res.json({ success: true });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
   }
 });
 
-app.post('/send-whatsapp-media', async (req, res) => {
+app.post('/send-whatsapp-media', requireAgent, async (req, res) => {
   try {
     const { phone, message, channelId, mediaUrl, base64, fileName, mimeType } = req.body || {};
     if (!phone) {
@@ -667,14 +829,20 @@ app.post('/send-whatsapp-media', async (req, res) => {
 
     const target = resolveTargetSession(channelId);
     if (!target || target.status !== 'connected' || !target.sock) {
-      return res.status(503).json({ success: false, error: 'جلسة الواتساب غير متصلة حالياً' });
+      return res.status(503).json({ success: false, error: 'رقم الواتساب لهذه القناة غير متصل حالياً، اربطه من صفحة /qr' });
     }
 
     let buffer = null;
     if (base64) {
       buffer = Buffer.from(base64, 'base64');
     } else if (mediaUrl) {
+      if (!/^https:\/\//i.test(String(mediaUrl))) {
+        return res.status(400).json({ success: false, error: 'رابط المرفق غير صالح' });
+      }
       const response = await fetch(mediaUrl);
+      if (!response.ok) {
+        return res.status(400).json({ success: false, error: 'تعذر تحميل المرفق من الرابط' });
+      }
       const arrBuf = await response.arrayBuffer();
       buffer = Buffer.from(arrBuf);
     }
@@ -685,7 +853,7 @@ app.post('/send-whatsapp-media', async (req, res) => {
 
     const safeFileName = fileName || 'attachment';
     const safeMime = mimeType || 'application/octet-stream';
-    const jid = phoneToJid(phone);
+    const jid = await resolveSendJid(target.sock, phone);
 
     if (safeMime.startsWith('image/')) {
       await target.sock.sendMessage(jid, {
@@ -709,5 +877,15 @@ app.post('/send-whatsapp-media', async (req, res) => {
 
 app.listen(PORT, async () => {
   console.log(`Tawasulna WhatsApp Server running on port ${PORT}`);
-  await initChannelsAndSavedSessions();
+  if (!PANEL_PASSWORD) console.warn('⚠️ PANEL_PASSWORD غير مضبوط: صفحة /qr مفتوحة لأي أحد');
+  if (!ENFORCE_AGENT_AUTH) console.warn('⚠️ ENFORCE_AGENT_AUTH غير مفعّل: الإرسال متاح بدون تحقق من الموظف');
+  try {
+    await initChannelsAndSavedSessions();
+  } catch (err) {
+    console.error('تعذر تحميل القنوات عند التشغيل:', err.message);
+  }
 });
+
+// لا نخلي خطأ غير متوقع يطيّح السيرفر كامل
+process.on('unhandledRejection', (err) => console.error('unhandledRejection:', err?.message || err));
+process.on('uncaughtException', (err) => console.error('uncaughtException:', err?.message || err));
